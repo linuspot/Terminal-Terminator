@@ -1,0 +1,4 @@
+# the Pis run these with bash: always plain Unix line ends
+*.sh text eol=lf
+*.py text eol=lf
+*.png binary

@@ -1,0 +1,8 @@
+# never on GitHub: the player of this machine, logs, the referee's ledger
+battle_config.json
+battle_games.log
+hideout/
+__pycache__/
+*.pyc
+*.jsonl
+update_key.txt
