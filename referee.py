@@ -18,6 +18,9 @@ The referee is the memory of the game. It:
     the player dies; after VIRUS_SPREAD_AFTER it jumps to the seat neighbours
   - coop: drains the plant's health and runs the final countdown
   - versus: declares the last player standing the winner
+  - keeps everyone's POINTS (versus): +1 every 30 s while not dead; attacks
+    cost points; it flips the coin for every attack (task for the defender, or
+    a duel) and pays out the result
   - writes every event to a JSON-lines ledger and rebuilds from it on startup
 The Pis get the game from GitHub (type 'setup' for the line to run on a Pi).
 
@@ -35,12 +38,14 @@ import socket
 import socketserver
 import sys
 import queue
+import random
 import threading
 import time
 import uuid
 from datetime import datetime
 
 import battle_update   # where the game lives on GitHub (for 'setup')
+import battle_games    # shared rules: attack levels, prices, points
 
 # =========================
 # CONFIG
@@ -61,7 +66,10 @@ MODES_BUILT = ["coop", "versus"]
 DEFAULT_MODE = "coop"
 
 # Attacks that make a player DOWN while they last (they undo themselves on the Pi).
+# CURSOR is not one of them: a drifting mouse is a nuisance, you can still play.
 TIMED_ATTACKS = {"SCREEN_OFF", "FLIP", "ROTATE", "KEYBOARD_OFF", "SCRAMBLE"}
+ALL_ATTACKS = set(battle_games.ATTACK_TIER)
+ATTACK_FORGOTTEN_AFTER = 900.0  # seconds: an attack nobody reported a result for is dropped
 
 # =========================
 # GAME RULES (guesses - tune these by watching a real day)
@@ -172,6 +180,8 @@ class Game:
         self.reset(DEFAULT_MODE)
         # Live-only info (not in the ledger): who is online, from which IP.
         self.live = {}   # pid -> {"last_seen", "ip", "hwid", "effects"}
+        self.attacks = {}   # attack id -> attack waiting for its task / duel result
+        self.hits = {}      # pid -> [{"id", "action", "by"}]: attacks that lost a duel, to apply on their own Pi
         self.last_snapshot = (None, None)
         self.last_snapshot_time = 0.0
 
@@ -184,6 +194,7 @@ class Game:
         self.countdown = None
         self.over = False
         self.winner = None    # versus: pid of the last player standing
+        self.income_clock = 0.0
 
     # ---------- events ----------
     def emit(self, event_type, quiet=False, **fields):
@@ -217,6 +228,7 @@ class Game:
                 "virus_since": None,   # game time of infection, None = healthy
                 "virus_by": None,
                 "virus_spread": False,
+                "points": battle_games.POINTS_START,
             }
             # A new player on a reflashed Pi sits where the previous one sat.
             old = event.get("takes_seat_of")
@@ -267,6 +279,12 @@ class Game:
         elif kind == "winner":
             self.over = True
             self.winner = pid
+        elif kind == "income":
+            for receiver in event.get("pids", []):
+                if receiver in self.players:
+                    self.players[receiver]["points"] += int(event.get("amount", 1))
+        elif kind in ("attack", "defended", "duel_won", "refund") and player:
+            player["points"] += int(event.get("points", 0))      # negative for "attack"
 
     def describe(self, event):
         kind = event.get("type")
@@ -305,6 +323,23 @@ class Game:
             return "THE PLANT IS DEAD"
         if kind == "winner":
             return f"{name} WINS - last player standing" if event.get("pid") else "Nobody survived"
+        what = str(event.get("action", "")).replace("SCRAMBLE", "LAYOUT").replace("SCREEN_OFF", "SCREEN")
+        target = self.name_of(event.get("target"))
+        if kind == "attack":
+            paid = f" ({-int(event.get('points', 0))} points)" if event.get("points") else ""
+            way = "a DUEL" if event.get("way") == "duel" else f"a task for {target}"
+            sender = self.name_of(event.get("pid")) if event.get("pid") else event.get("by")
+            return f"{sender} sends {what} to {target}{paid} - {way}"
+        if kind == "defended":
+            won = "won the duel" if event.get("way") == "duel" else "won the task"
+            gain = f", +{event.get('points')} points" if event.get("points") else ""
+            return f"{name} {won} against {event.get('by')}'s {what}{gain}"
+        if kind == "duel_won":
+            return f"{name} won the duel: {what} hits {target}, +{event.get('points')} points back"
+        if kind == "hit":
+            return f"{what} hits {name} (by {event.get('by')})"
+        if kind == "refund":
+            return f"{name} gets {event.get('points')} points back ({what} was called off)"
         return kind
 
     def rebuild(self):
@@ -393,6 +428,7 @@ class Game:
             if not player or player["retired"]:
                 return {"type": "HEARTBEAT_ACK", "known": False,
                         "replaced": bool(player), **self.game_state()}
+            effects = [effect for effect in effects if effect in TIMED_ATTACKS]   # the cursor doesn't count
             if not self.over:
                 if effects and player["status"] == "alive":
                     self.emit("down", pid=pid, by="unknown", effects=effects)
@@ -403,6 +439,96 @@ class Game:
                     self.emit("recovered", pid=pid, by="timer")
             return {"type": "HEARTBEAT_ACK", "known": True, **self.public(player), **self.game_state()}
 
+    def start_attack(self, target_pid, action, attacker, attacker_ip):
+        """An agent got attacked. Check, charge the attacker, flip the coin. The attack
+        lands only later: if the defender loses the task, or whoever loses the duel."""
+        with self.lock:
+            self.forget_old_attacks()
+            target = self.active().get(target_pid)
+            if action not in ALL_ATTACKS:
+                return {"ok": False, "error": "UNKNOWN_ATTACK"}
+            if not target:
+                return {"ok": False, "error": "TARGET_NOT_IN_THE_GAME"}
+            if self.over:
+                return {"ok": False, "error": "GAME_OVER"}
+            if target["status"] == "dead":
+                return {"ok": False, "error": "TARGET_IS_DEAD"}
+            if action == "VIRUS" and target["virus_since"] is not None:
+                return {"ok": False, "error": "ALREADY_INFECTED"}
+            if any(a["target"] == target_pid for a in self.attacks.values()):
+                return {"ok": False, "error": "TARGET_IS_BUSY_DEFENDING"}
+            sender = self.find_by_ip(attacker_ip, exclude=target_pid)
+            if self.mode == "versus":
+                if not sender:
+                    return {"ok": False, "error": "ATTACKER_NOT_IN_THE_GAME"}
+                if sender["status"] == "dead":
+                    return {"ok": False, "error": "DEAD_PLAYERS_CANNOT_ATTACK"}
+                if any(a["attacker"] == sender["pid"] and a["way"] == "duel" for a in self.attacks.values()):
+                    return {"ok": False, "error": "YOU_ARE_ALREADY_IN_A_DUEL"}
+                cost = battle_games.price(action)
+                if sender["points"] < cost:
+                    return {"ok": False, "error": "NOT_ENOUGH_POINTS", "points": sender["points"], "price": cost}
+                way = "duel" if random.random() < battle_games.DUEL_CHANCE else "task"
+            else:
+                cost, way = 0, "task"          # coop: the enemy attacks for free; always a task
+            attack_id = uuid.uuid4().hex[:10]
+            self.attacks[attack_id] = {"id": attack_id, "attacker": sender["pid"] if sender else None,
+                                       "by": sender["name"] if sender else attacker[:32],
+                                       "target": target_pid, "action": action, "price": cost,
+                                       "way": way, "since": time.time()}
+            self.emit("attack", pid=sender["pid"] if sender else None, by=attacker[:32], target=target_pid,
+                      action=action, way=way, points=-cost)
+            return {"ok": True, "id": attack_id, "way": way, "price": cost,
+                    "points": sender["points"] if sender else None}
+
+    def attack_result(self, reporter_pid, attack_id, result):
+        """The defender's agent tells how it went: defended (task won), hit (task lost),
+        duel_won / duel_lost (from the defender's side), draw, or cancel (the duel never started)."""
+        with self.lock:
+            attack = self.attacks.get(attack_id)
+            if not attack or attack["target"] != reporter_pid:
+                return {"ok": True, "counted": False}
+            del self.attacks[attack_id]
+            target, sender = attack["target"], attack["attacker"]
+            action, cost, way = attack["action"], attack["price"], attack["way"]
+            if self.over:
+                return {"ok": True, "counted": False}
+            if result in ("defended", "duel_won"):
+                self.emit("defended", pid=target, by=attack["by"], action=action, way=way, points=cost)
+                if result == "duel_won" and sender:
+                    self.hit(sender, action, by=self.name_of(target), attack_id=attack_id)
+            elif result in ("hit", "duel_lost"):
+                if result == "duel_lost" and sender:
+                    self.emit("duel_won", pid=sender, target=target, action=action,
+                              points=battle_games.refund_for_duel_win(action) if cost else 0)
+                self.hit(target, action, by=attack["by"], attack_id=attack_id, on_own_pi=True)
+            elif result == "cancel" and sender and cost:
+                self.emit("refund", pid=sender, action=action, points=cost)
+            return {"ok": True, "counted": True}
+
+    def hit(self, pid, action, by, attack_id, on_own_pi=False):
+        """The attack lands on pid. The virus is kept here; other attacks run on the Pi:
+        the defender's agent applies it itself (on_own_pi), the attacker's agent hears it in its heartbeat."""
+        player = self.players.get(pid)
+        if not player or player["status"] == "dead":
+            return
+        self.emit("hit", pid=pid, by=by, action=action)
+        if action == "VIRUS":
+            if player["virus_since"] is None:
+                self.emit("infected", pid=pid, by=by)
+        elif not on_own_pi:
+            self.hits.setdefault(pid, []).append({"id": attack_id, "action": action, "by": by})
+
+    def hit_done(self, pid, attack_id):
+        with self.lock:
+            self.hits[pid] = [h for h in self.hits.get(pid, []) if h["id"] != attack_id]
+            return {"ok": True}
+
+    def forget_old_attacks(self):
+        for attack_id, attack in list(self.attacks.items()):
+            if time.time() - attack["since"] > ATTACK_FORGOTTEN_AFTER:
+                del self.attacks[attack_id]
+
     def report(self, pid, action, attacker, attacker_ip, ok, remaining=(), what=""):
         """An agent tells us it was attacked or recovered."""
         with self.lock:
@@ -411,32 +537,12 @@ class Game:
                 return {"ok": True, "counted": False}
             target_ip = self.live.get(pid, {}).get("ip")
             known_attacker = self.find_by_ip(attacker_ip, exclude=pid)
-            by = known_attacker["name"] if known_attacker else f"{attacker}?"
+            by = known_attacker["name"] if known_attacker else attacker
             from_self = (attacker_ip == target_ip or attacker_ip.startswith("127.")
                          or attacker.strip().lower() == player["name"].lower())
 
             if known_attacker and known_attacker["status"] == "dead":
                 return {"ok": True, "counted": False, "error": "DEAD_PLAYERS_CANNOT_ATTACK"}
-
-            if action == "VIRUS":
-                if player["status"] == "dead":
-                    return {"ok": True, "counted": False, "error": "TARGET_IS_DEAD"}
-                if player["virus_since"] is not None:
-                    return {"ok": True, "counted": False, "error": "ALREADY_INFECTED"}
-                self.emit("infected", pid=pid, by=by)
-                return {"ok": True, "counted": True}
-
-            if action == "SAVE":
-                # The player won a task window on their own Pi (allowed in every mode).
-                if what == "VIRUS":
-                    if player["virus_since"] is not None and player["status"] != "dead":
-                        self.emit("cured", pid=pid)
-                        return {"ok": True, "counted": True}
-                    return {"ok": True, "counted": False}
-                if player["status"] == "down" and not remaining:
-                    self.emit("recovered", pid=pid, by="themselves (task)")
-                    return {"ok": True, "counted": True}
-                return {"ok": True, "counted": False}
 
             if action in TIMED_ATTACKS and ok and player["status"] == "alive":
                 self.emit("down", pid=pid, by=by, effects=[action])
@@ -465,6 +571,8 @@ class Game:
             "died_at": player["died_at"],
             "virus": round(self.virus_level(player), 3),
             "virus_seed": player["virus_since"],
+            "points": player["points"],
+            "hits": list(self.hits.get(player["pid"], [])),
         }
 
     def virus_level(self, player):
@@ -508,6 +616,15 @@ class Game:
                         self.emit("death", pid=pid, name=player["name"])
 
             self.tick_virus()
+
+            if self.mode == "versus":
+                self.income_clock += dt
+                while self.income_clock >= battle_games.POINTS_EVERY:
+                    self.income_clock -= battle_games.POINTS_EVERY
+                    earners = [pid for pid, p in self.active().items()
+                               if p["status"] != "dead" and self.is_online(pid)]
+                    if earners:
+                        self.emit("income", quiet=True, pids=earners, amount=battle_games.POINTS_INCOME)
 
             if self.mode == "coop":
                 self.tick_coop(dt)
@@ -641,6 +758,15 @@ class TcpHandler(socketserver.StreamRequestHandler):
                     self.reply({"ok": False, "error": "NO_HWID"})
                 else:
                     self.reply(GAME.register(hwid, str(request.get("name", "")).strip(), pid))
+            elif kind == "ATTACK":
+                self.reply(GAME.start_attack(pid, str(request.get("action", "")).upper()[:32],
+                                             str(request.get("attacker", "UNKNOWN"))[:32],
+                                             str(request.get("attacker_ip", ""))))
+            elif kind == "RESULT":
+                self.reply(GAME.attack_result(pid, str(request.get("id", ""))[:32],
+                                              str(request.get("result", ""))[:16]))
+            elif kind == "HIT_DONE":
+                self.reply(GAME.hit_done(pid, str(request.get("id", ""))[:32]))
             elif kind == "EVENT":
                 self.reply(GAME.report(
                     pid,
@@ -712,7 +838,7 @@ def print_status(game):
             print("No players yet.")
             return
         order = [p for p in game.seating if p in players] + [p for p in players if p not in game.seating]
-        print(f"{'seat':<5}{'name':<34}{'state':<26}{'deaths':<8}neighbours")
+        print(f"{'seat':<5}{'name':<34}{'state':<26}{'points':<8}neighbours")
         for pid in order:
             player = players[pid]
             seat = str(game.seating.index(pid) + 1) if pid in game.seating else "-"
@@ -728,7 +854,7 @@ def print_status(game):
                 state += " (off)"
             left, right = game.neighbours(pid)
             neighbours = f"{game.name_of(left)} | {game.name_of(right)}" if left else ""
-            print(f"{seat:<5}{player['name']:<34}{state:<26}{player['deaths']:<8}{neighbours}")
+            print(f"{seat:<5}{player['name']:<34}{state:<26}{player.get('points', 0):<8}{neighbours}")
         retired = len(game.players) - len(players)
         if retired:
             print(f"({retired} earlier player(s) left when their Pi was reflashed)")

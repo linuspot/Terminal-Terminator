@@ -7,8 +7,8 @@ service does this; see pi_install.sh). It downloads the game from GitHub and
 replaces the files that changed. So: push a change to GitHub, restart the
 Pis, and they are all up to date.
 
-Only the game files are ever written: never battle_config.json (the player)
-or the hideout. Without internet the Pi simply starts with the files it has.
+Only the game files are ever written: never battle_config.json (the player).
+Without internet the Pi simply starts with the files it has.
 
 By hand:   sudo python3 battle_update.py
 """

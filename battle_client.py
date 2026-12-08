@@ -7,17 +7,16 @@ pi_install.sh). By hand, on a Pi running battle_agent.py (no sudo needed):
     python3 battle_client.py
 On a new or reflashed Pi it first asks for your player name.
 
-Before an attack is sent you must win a task: a window game (quicktime,
-simon, basket) or a code hunt in the target's hideout folder. Stronger
-attacks get harder tasks. Or 'challenge' someone to a duel instead: the
-loser of the duel gets the attack. Type 'help' for all commands.
+Attacks cost points (you get +1 every 30 seconds while you're alive).
+Then a coin flip: either the target first gets a task (they win it: the
+attack is stopped and they earn your points), or you duel them (the loser
+gets the attack; win and you get half your points back). Type 'help'.
 
 Players are discovered automatically over the local network.
 """
 
 import json
 import os
-import random
 import socket
 import subprocess
 import sys
@@ -32,8 +31,6 @@ PORT = 5000
 DISCOVERY_PORT = 5001
 DISCOVERY_TIMEOUT = 1.0
 TOKEN = "POEP"
-TASK_SECONDS = 60              # time limit for an attack task window
-CODE_HUNT_SECONDS = 180        # time to find the code before the attack is called off
 HERE = os.path.dirname(os.path.abspath(__file__))
 GAMES_SCRIPT = os.path.join(HERE, "battle_games.py")
 CONFIG_FILE = os.path.join(HERE, "battle_config.json")
@@ -43,11 +40,11 @@ ATTACK_WORDS = {
     "flip": "FLIP",
     "rotate": "ROTATE",
     "keyboard": "KEYBOARD_OFF",
+    "cursor": "CURSOR",
     "layout": "SCRAMBLE",
     "virus": "VIRUS",
 }
 RECOVER_WORDS = {word: action for word, action in ATTACK_WORDS.items() if word != "virus"}
-CODE_HUNTS = {}                # target name (lowercase) -> {"name", "kind", "action", "until"}
 
 
 def load_player_name():
@@ -196,155 +193,74 @@ def find_target(words, allow_self=True):
 
 
 # =========================
-# TASKS BEFORE AN ATTACK
+# ATTACKING
 # =========================
-def play_task(task, tier, title):
-    """Open the task window. True = won, False = lost, None = could not start."""
-    try:
-        result = subprocess.run([sys.executable, GAMES_SCRIPT, "task", task, str(tier), str(TASK_SECONDS), title],
-                                capture_output=True, text=True, timeout=TASK_SECONDS + 30)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        print(f"Could not open the task window: {exc}")
-        return None
-    if result.returncode == 2 or "NO_PYGAME" in result.stdout:
-        print("The task window needs pygame:  sudo apt install python3-pygame")
-        return None
-    if result.returncode not in (0, 1):
-        print("The task window crashed:", (result.stderr or "").strip()[-300:])
-        return None
-    return result.returncode == 0
+def my_points():
+    """This player's points (the referee keeps them; our own agent knows them). None if unknown."""
+    points = send_action(MY_PI, "STATUS").get("points")
+    return points if isinstance(points, int) else None
 
 
 def chosen_game(words, options):
-    """'homo pong' -> (['homo'], 'pong'). For testing: a game name at the end picks that game."""
+    """'homo pong' -> (['homo'], 'pong'). For testing: a duel name at the end picks that duel."""
     if len(words) > 1 and words[-1].lower() in options:
         return words[:-1], words[-1].lower()
     return words, None
 
 
 def attack(kind, words):
-    words, task = chosen_game(words, battle_games.ATTACK_TASKS)
-    target, _ = find_target(words, allow_self=False)
-    if not target:
-        return
-    action = ATTACK_WORDS[kind]
-    tier = battle_games.ATTACK_TIER[action]
-    task = task or battle_games.attack_task()
-    if task == "codehunt":
-        CODE_HUNTS[target["name"].lower()] = {"name": target["name"], "kind": kind, "action": action,
-                                              "until": time.time() + CODE_HUNT_SECONDS}
-        name = target["name"]
-        print(f"To {kind.upper()} {name}, find {name}'s secret code. It is hidden in their hideout.")
-        print(f"  ls {name} [folder]      look inside a folder")
-        print(f"  cat {name} <file>       read a file")
-        print(f"  code {name} <CODE>      use the code and launch the attack")
-        print(f"You have {CODE_HUNT_SECONDS // 60} minutes. 'giveup' calls it off.")
-        return
-    print(f"Win the {task.upper()} task (difficulty {tier}) to launch {kind.upper()} on {target['name']}...")
-    won = play_task(task, tier, f"ATTACK: {kind.upper()} on {target['name']}")
-    if won is None:
-        return
-    if not won:
-        print("Task failed - the attack was not sent.")
-        return
-    print(f"Task won! Attacking {target['name']} with {kind.upper()}...")
-    show(send_action(target, action))
-
-
-def challenge(kind, words):
-    """Duel the target. The loser of the duel gets the attack."""
     words, game = chosen_game(words, battle_games.DUELS)
     target, _ = find_target(words, allow_self=False)
     if not target:
         return
     action = ATTACK_WORDS[kind]
-    tier = battle_games.ATTACK_TIER[action]
-    game = game or battle_games.pick_duel()
-    seed = random.randrange(1, 1 << 30)
-    response = send_action(target, "CHALLENGE", what=game, tier=tier, seed=seed, label=kind.upper())
+    name, word = target["name"], kind.upper()
+    response = send_action(target, action, what=game or "")
     if not response.get("ok"):
-        show(response)
+        if response.get("error") == "NOT_ENOUGH_POINTS":
+            print(f"Not enough points: {word} costs {response.get('price')}, you have {response.get('points')}.")
+        else:
+            show(response)
         return
-    name = battle_games.DUELS[game].NAME
-    print(f"DUEL: {name} against {target['name']}. The loser gets {kind.upper()}!")
+    paid = response.get("price") or 0
+    left = response.get("points")
+    if paid:
+        print(f"Paid {paid} points for {word}" + (f" ({left} left)." if left is not None else "."))
+    if response.get("way") != "duel":
+        print(f"{name} first has to win a task. If they win, {word} is stopped and they get your {paid} points.")
+        print(f"If they lose, {word} hits them.")
+        return
+    duel(target, kind, response, paid)
+
+
+def duel(target, kind, response, paid):
+    """The coin said DUEL: this Pi runs the game, the target's Pi joins. The loser gets the attack."""
+    game, name, word = response.get("game"), target["name"], kind.upper()
+    if game not in battle_games.DUELS:
+        print("The duel could not start.")
+        return
+    print(f"DUEL! {battle_games.DUELS[game].NAME} against {name}. The loser gets {word}!")
     try:
-        result = subprocess.run([sys.executable, GAMES_SCRIPT, "duel", game, "host", target["ip"], str(tier), str(seed),
-                                 kind.upper(), target["name"]], capture_output=True, text=True, timeout=300)
+        result = subprocess.run([sys.executable, GAMES_SCRIPT, "duel", game, "host", target["ip"],
+                                 str(response.get("tier", 1)), str(response.get("seed", 1)), word, name],
+                                capture_output=True, text=True, timeout=300)
     except (OSError, subprocess.TimeoutExpired) as exc:
         print(f"The duel window did not work: {exc}")
         return
     outcome = result.stdout.strip().splitlines()[-1] if result.stdout.strip() else ""
     if outcome == "WIN":
-        print(f"You won the duel! {kind.upper()} hits {target['name']}.")
-        show(send_action(target, action, duel=True))
+        back = f" You get {(paid + 1) // 2} points back." if paid else ""
+        print(f"You won the duel! {word} hits {name}.{back}")
     elif outcome == "LOSE":
-        print(f"You lost the duel... {kind.upper()} hits you.")
-        show(send_action(MY_PI, action, duel=True, attacker=target["name"]))
+        print(f"You lost the duel... your own {word} hits you, and {name} gets your {paid} points.")
     elif outcome == "DRAW":
         print("Draw. Nobody gets hit.")
     elif outcome == "CANCEL":
-        print(f"{target['name']} never joined the duel. Called off.")
+        print(f"{name} never joined the duel. Called off: you get your points back.")
     elif result.returncode == 2 or outcome == "NO_PYGAME":
         print("The duel window needs pygame:  sudo apt install python3-pygame")
     else:
         print("The duel window crashed:", (result.stderr or "").strip()[-300:])
-
-
-def use_code(words):
-    if len(words) < 2:
-        print("Usage: code [Player Name] <CODE>")
-        return
-    target, code = find_target(words[:-1])
-    if not target:
-        return
-    code = words[-1].upper()
-    hunt = CODE_HUNTS.get(target["name"].lower())
-    if not hunt or time.time() > hunt["until"]:
-        CODE_HUNTS.pop(target["name"].lower(), None)
-        print(f"No code hunt on {target['name']} is running. Start one with an attack.")
-        return
-    response = send_action(target, hunt["action"], code=code)
-    if response.get("error") == "WRONG_CODE":
-        print("Wrong code. Keep looking.")
-        return
-    CODE_HUNTS.pop(target["name"].lower(), None)
-    if response.get("ok"):
-        print(f"Code accepted! {hunt['kind'].upper()} launched on {target['name']}.")
-    show(response)
-
-
-def hideout(command, words):
-    target, path = find_target(words)
-    if not target:
-        return
-    if command == "ls":
-        response = send_action(target, "HIDEOUT_LS", path=path)
-        if response.get("ok"):
-            print(f"{target['name']}:/{response.get('path', '').strip('/')}")
-            for entry in response.get("entries", []):
-                print(f"  {entry}")
-            if not response.get("entries"):
-                print("  (empty)")
-            return
-    else:
-        if not path:
-            print(f"Usage: cat {target['name']} <file>")
-            return
-        response = send_action(target, "HIDEOUT_CAT", path=path)
-        if response.get("ok"):
-            print(response.get("text", ""))
-            return
-    show(response)
-
-
-def my_code():
-    response = send_action(MY_PI, "MYCODE")
-    if response.get("ok"):
-        print(f"Your secret code: {response['code']}")
-        print(f"Hide it in a file somewhere in {response['hideout']}")
-        print("(make folders and decoy files there; other players can look but not change anything)")
-    else:
-        show(response)
 
 
 # =========================
@@ -365,23 +281,21 @@ def print_help():
     print("  players                         List online players")
     print("  status [Player Name]            Check a player's status")
     print("  ping [Player Name]              Ping a player")
-    print("  attack screen [Player Name]    Turn off their screen for 10 seconds (versus)")
-    print("  attack flip [Player Name]      Turn their screen upside down for 20 seconds (versus)")
-    print("  attack rotate [Player Name]    Keep turning their screen for 20 seconds (versus)")
-    print("  attack keyboard [Player Name]  Switch off their keyboard for 15 seconds (versus)")
-    print("  attack layout [Player Name]    Scramble their letter + number keys for 30 seconds (versus)")
-    print("  attack virus [Player Name]     Infect them: their screen slowly turns black (versus)")
-    print("                                  (every attack first needs a task: win it, or find their code)")
-    print("  challenge [attack] [Player Name]  Duel them instead (random duel). The LOSER gets the attack (versus)")
-    print("  (testing: put a game at the end to choose it, e.g. 'challenge flip Bob pong' or 'attack flip Bob simon'")
-    print(f"   duels: {', '.join(battle_games.DUELS)}   tasks: {', '.join(battle_games.ATTACK_TASKS)})")
+    cost = lambda word: battle_games.price(ATTACK_WORDS[word])
+    print(f"  attack screen [Player Name]    Turn off their screen for 10 seconds          {cost('screen')} points")
+    print(f"  attack flip [Player Name]      Turn their screen upside down for 20 seconds  {cost('flip')} points")
+    print(f"  attack rotate [Player Name]    Keep turning their screen for 20 seconds      {cost('rotate')} points")
+    print(f"  attack keyboard [Player Name]  Switch off their keyboard for 15 seconds      {cost('keyboard')} points")
+    print(f"  attack cursor [Player Name]    Make their mouse drift for 2 minutes          {cost('cursor')} points")
+    print(f"  attack layout [Player Name]    Scramble their keys and arrows for 30 seconds {cost('layout')} points")
+    print(f"  attack virus [Player Name]     Their screen slowly turns black, then dead    {cost('virus')} points")
+    print("                                  Coin flip: they get a task first (win = stopped, they get your points)")
+    print("                                  or you duel (the loser gets the attack; you win = half your points back)")
+    print(f"  (testing: a duel name at the end picks the duel if it comes to one: {', '.join(battle_games.DUELS)})")
+    print(f"  You get +{battle_games.POINTS_INCOME} point every {battle_games.POINTS_EVERY} seconds while you're alive.")
     print("  recover screen|flip|rotate|keyboard|layout [Player Name]")
     print("                                  Undo that attack on a teammate early (coop)")
-    print("  ls [Player Name] [folder]      Look in a player's hideout")
-    print("  cat [Player Name] [file]       Read a file in a player's hideout")
-    print("  code [Player Name] [CODE]      Use a code you found (during a code hunt)")
-    print("  giveup                          Call off your code hunts")
-    print("  mycode                          Show your own secret code and where to hide it")
+    print("  points                          How many points you have")
     print("  help                            Dit is de hulp al, als je meer nodig hebt dan de commands weet ik niet of er nog veel in je toekomst ligt")
     print("  quit                            Exit")
 
@@ -396,7 +310,8 @@ def main():
 
     while True:
         try:
-            command = input("\n> ").strip()
+            points = my_points()
+            command = input(f"\n[{points} points] > " if points is not None else "\n> ").strip()
         except (KeyboardInterrupt, EOFError):
             print()
             break
@@ -421,11 +336,6 @@ def main():
                 print(f"Usage: attack {'|'.join(ATTACK_WORDS)} [Player Name]")
             else:
                 attack(parts[1].lower(), parts[2:])
-        elif verb == "challenge":
-            if len(parts) < 3 or parts[1].lower() not in ATTACK_WORDS:
-                print(f"Usage: challenge {'|'.join(ATTACK_WORDS)} [Player Name]")
-            else:
-                challenge(parts[1].lower(), parts[2:])
         elif verb == "recover":
             if len(parts) < 3 or parts[1].lower() not in RECOVER_WORDS:
                 print(f"Usage: recover {'|'.join(RECOVER_WORDS)} [Player Name]")
@@ -434,18 +344,9 @@ def main():
                 if target:
                     print(f"Recovering {target['name']} from {parts[1].upper()}...")
                     show(send_action(target, "RECOVER", what=RECOVER_WORDS[parts[1].lower()]))
-        elif verb in {"ls", "cat"}:
-            if len(parts) < 2:
-                print(f"Usage: {verb} [Player Name] {'[folder]' if verb == 'ls' else '[file]'}")
-            else:
-                hideout(verb, parts[1:])
-        elif verb == "code":
-            use_code(parts[1:])
-        elif verb == "giveup":
-            CODE_HUNTS.clear()
-            print("Code hunts called off.")
-        elif verb == "mycode":
-            my_code()
+        elif verb == "points":
+            points = my_points()
+            print(f"You have {points} points." if points is not None else "Points unknown: is the referee running?")
         else:
             print("Unknown command. Type 'help' for commands.")
 

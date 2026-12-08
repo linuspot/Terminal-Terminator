@@ -11,8 +11,8 @@ Try a task yourself, in a terminal on the Pi's desktop:
     python3 battle_games.py task steady 1
     python3 battle_games.py overlay --demo        (what the virus looks like)
 
-Duels (pong, penalty, brawl, maze, hidnogg) are started by 'challenge' in the
-client: the challenger's Pi hosts, the other Pi joins over TCP port 5004.
+Duels (pong, penalty, brawl, maze, hidnogg) happen when an attack turns into a duel
+(half of all attacks): the attacker's Pi hosts, the defender's Pi joins over TCP port 5004.
 
 The agent and the client start these themselves:
     task <name> <difficulty> [seconds] [title...]   exit code 0 = won, 1 = lost
@@ -36,31 +36,41 @@ ASSETS = os.path.join(HERE, "assets")
 # =========================
 # RULES SHARED BY THE AGENT AND THE CLIENT (no pygame needed for these)
 # =========================
-# Stronger attacks get harder tasks: 1 = easy, 4 = hardest.
+# Attack level 1-4: stronger attacks cost more and get harder tasks.
 ATTACK_TIER = {
     "SCREEN_OFF": 1,
     "FLIP": 1,
     "ROTATE": 2,
     "KEYBOARD_OFF": 2,
+    "CURSOR": 2,
     "SCRAMBLE": 3,
     "VIRUS": 4,
 }
+# POINTS: what an attack of each level costs. A defender who wins the task or the
+# duel earns the same amount; an attacker who wins the duel gets half back (rounded up).
+ATTACK_PRICE = {1: 2, 2: 4, 3: 6, 4: 10}
+POINTS_START = 5          # points every player starts a game with
+POINTS_INCOME = 1         # +1 point ...
+POINTS_EVERY = 30         # ... every 30 seconds, for every player that is not dead
+DUEL_CHANCE = 0.5         # chance that an attack becomes a duel (otherwise: the defender gets a task)
+
 WINDOW_TASKS = ["quicktime", "simon", "basket", "balance", "oddone", "steady"]
 MOUSE_TASKS = ["simon", "oddone", "steady"]       # these work while the keyboard is switched off
-ATTACK_TASKS = WINDOW_TASKS + ["codehunt"]   # codehunt = find the target's code in their hideout
 
 
-def attack_task():
-    """Task the ATTACKER has to finish before the attack is sent."""
-    return random.choice(ATTACK_TASKS)
+def price(effect):
+    return ATTACK_PRICE[ATTACK_TIER[effect]]
 
 
-def save_task(effect):
-    """Task the VICTIM gets to save themselves, or None if they can't."""
-    if effect == "SCREEN_OFF":
-        return None                 # the screen is off: nothing to see
-    if effect == "KEYBOARD_OFF":
-        return random.choice(MOUSE_TASKS)   # only the mouse works
+def refund_for_duel_win(effect):
+    """What the attacker gets back for winning the duel: half the price, rounded up."""
+    return (price(effect) + 1) // 2
+
+
+def save_task(effect, active=()):
+    """Task the defender gets before the attack lands. 'active' = attacks already on this Pi."""
+    if "KEYBOARD_OFF" in active:
+        return random.choice(MOUSE_TASKS)   # only the mouse works right now
     return random.choice(WINDOW_TASKS)
 
 
@@ -794,10 +804,10 @@ def run_task(name, tier, seconds=60.0, title="", auto=None):
 
 
 # =========================
-# DUELS (two Pis, real time) - started by 'challenge'
+# DUELS (two Pis, real time) - half of all attacks become one
 # =========================
-# The challenger's Pi is the HOST: it runs the game and sends what it looks
-# like 30 times a second. The challenged Pi is the GUEST: it sends its keys
+# The attacker's Pi is the HOST: it runs the game and sends what it looks
+# like 30 times a second. The defender's Pi is the GUEST: it sends its keys
 # and draws what the host sends. Both see the same picture.
 DUEL_PORT = 5004
 DUEL_CONNECT_SECONDS = 15       # no opponent by then = the challenge is called off

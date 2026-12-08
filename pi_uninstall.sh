@@ -4,7 +4,7 @@
 #     curl -sL https://raw.githubusercontent.com/linuspot/Terminal-Terminator/main/pi_uninstall.sh | sudo bash
 #
 # Stops the agent (the screen and keyboard go back to normal), removes the
-# service, the client window at startup and ~/battle (with the player and the hideout).
+# service, the client window at startup and ~/battle (with the player).
 # pygame and wlr-randr stay installed.
 set -e
 

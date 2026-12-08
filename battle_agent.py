@@ -36,24 +36,20 @@ undo it early with RECOVER):
   FLIP         - screen upside down
   ROTATE       - screen turns 90 degrees every few seconds
   KEYBOARD_OFF - keyboard does nothing, the mouse still works
-  SCRAMBLE     - letter and number keys are swapped around; a cheat sheet
-                 (SCRAMBLED_KEYBOARD.txt) appears on the desktop until it ends
+  CURSOR       - the mouse pointer keeps drifting (2 minutes; doesn't count as down)
+  SCRAMBLE     - letter and number keys are swapped around, and the arrow keys among
+                 themselves; a cheat sheet (SCRAMBLED_KEYBOARD.txt) appears on the desktop
   VIRUS        - the referee infects this player; the overlay (battle_games.py)
                  turns more and more of the screen black until it is fully black (= dead)
 
-Saving yourself: when an attack lands, a task window pops up on this Pi
-(battle_games.py). Win it and the attack ends early. One try per attack.
-
-Challenges (versus): another player challenges this Pi to a duel. The agent
-opens the duel window here; the challenger's Pi runs the game. The loser of
-the duel gets the attack (no save task: the duel was the fight).
-
-The code hunt: every player has a secret code hidden somewhere in their
-'hideout' folder (next to this file). Other players can browse that folder,
-read-only, to find it; it is the only folder this agent ever shows.
+Points (versus, kept by the referee): an attack costs points. Then a coin flip:
+  - a TASK for the defender first: win it and the attack never lands (the defender
+    earns the price); lose it and the attack hits
+  - or a DUEL: the attacker's Pi runs the game, this Pi joins. The loser gets the
+    attack. Defender wins: they earn the price. Attacker wins: half the price back.
 
 Try the screen and keyboard effects on their own (restored after 8 seconds):
-    sudo python3 battle_agent.py test flip|rotate|keyboard|layout [seconds]
+    sudo python3 battle_agent.py test flip|rotate|keyboard|layout|cursor [seconds]
 
 Environment variables:
   BATTLE_DEBUG=1          allow everything, also without a referee, and
@@ -65,6 +61,7 @@ Environment variables:
 
 import atexit
 import json
+import math
 import os
 import signal
 import socket
@@ -100,16 +97,14 @@ EFFECT_SECONDS = {
     "ROTATE": 20,
     "KEYBOARD_OFF": 15,
     "SCRAMBLE": 30,
+    "CURSOR": 120,
 }
 DEBUG = os.environ.get("BATTLE_DEBUG") == "1"
 HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_FILE = os.path.join(HERE, "battle_config.json")
 GAMES_SCRIPT = os.path.join(HERE, "battle_games.py")
 GAMES_LOG = os.path.join(HERE, "battle_games.log")       # errors of task windows and the overlay
-HIDEOUT = os.path.join(HERE, "hideout")
-HIDEOUT_MAX_READ = 4096                                   # bytes shown of one hideout file
-CODE_CHARACTERS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"      # no 0/O or 1/I mix-ups
-ATTACKS = set(EFFECT_SECONDS) | {"VIRUS", "CHALLENGE"}
+ATTACKS = set(EFFECT_SECONDS) | {"VIRUS"}
 NAME_CHARACTERS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_- "
 NAME_ERRORS = {
     "NAME_EMPTY": "Player name cannot be empty.",
@@ -122,7 +117,6 @@ NAME_ERRORS = {
 PLAYER_NAME = "UNKNOWN"
 NEEDS_NAME = False                # running as a service without a player yet: the client asks the name
 PLAYER_ID = None                  # given by the referee, kept in battle_config.json
-SECRET_CODE = None                # this player's code for the code hunt, kept in battle_config.json
 HWID = ""
 EFFECTS = {}                      # attack name -> time.time() when it ends
 EFFECTS_LOCK = threading.Lock()
@@ -157,14 +151,12 @@ def get_hwid():
 
 
 def read_local_player():
-    """(name, player_id) from battle_config.json, either may be None. Also loads the secret code."""
-    global SECRET_CODE
+    """(name, player_id) from battle_config.json, either may be None."""
     try:
         with open(CONFIG_FILE, "r", encoding="utf-8") as file:
             config = json.load(file)
         name = str(config.get("player_name", "")).strip() or None
         pid = str(config.get("player_id", "")).strip() or None
-        SECRET_CODE = str(config.get("secret_code", "")).strip() or None
         return name, pid
     except (FileNotFoundError, json.JSONDecodeError, OSError, AttributeError):
         return None, None
@@ -173,8 +165,7 @@ def read_local_player():
 def save_local_player():
     try:
         with open(CONFIG_FILE, "w", encoding="utf-8") as file:
-            json.dump({"player_name": PLAYER_NAME, "player_id": PLAYER_ID,
-                       "secret_code": SECRET_CODE}, file, indent=2)
+            json.dump({"player_name": PLAYER_NAME, "player_id": PLAYER_ID}, file, indent=2)
     except OSError as exc:
         print(f"[CONFIG] could not save player: {exc}")
 
@@ -277,7 +268,8 @@ class RefereeLink:
         self.game = None              # game number the referee last told us
         self.replaced = False
         self.dead_ips = []            # addresses of dead players: their attacks are refused
-        self.virus_offered = None     # infection we already offered a save task for
+        self.points = None            # this player's points (from the referee)
+        self.hits_applied = set()     # lost duels we already applied on this Pi
         self.last_register_try = 0.0
         self.register_error = None
 
@@ -326,13 +318,13 @@ class RefereeLink:
         self.over = bool(ack.get("over"))
         self.dead_ips = ack.get("dead_ips") or []
         VIRUS_SCREEN.update(ack.get("virus_seed"), float(ack.get("virus") or 0))
-        seed = ack.get("virus_seed")
-        if seed is not None and seed != self.virus_offered and float(ack.get("virus") or 0) < 1:
-            self.virus_offered = seed
-            if DUELS.virus_from_duel:
-                DUELS.virus_from_duel = False      # lost a duel: no save task on top of that
-            else:
-                SAVE_TASKS.offer("VIRUS", time.time() + VIRUS_SAVE_SECONDS)
+        if "points" in ack:
+            self.points = ack.get("points")
+        for hit in ack.get("hits") or []:
+            # we attacked someone and lost the duel: our own attack hits us
+            if isinstance(hit, dict) and hit.get("id") not in self.hits_applied:
+                self.hits_applied.add(hit.get("id"))
+                threading.Thread(target=apply_duel_loss, args=(hit,), daemon=True).start()
         if ack.get("replaced") and not self.replaced:
             self.replaced = True
             print("[REFEREE] a new player has taken over this Pi. Stop this agent.")
@@ -646,7 +638,9 @@ VIRTUAL_NAME = b"battle-scrambled-keyboard"
 LETTER_KEYS = [30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50,
                49, 24, 25, 16, 19, 31, 20, 22, 47, 17, 45, 21, 44]
 DIGIT_KEYS = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
-SCRAMBLE_KEYS = LETTER_KEYS + DIGIT_KEYS     # SPACE, ENTER, BACKSPACE, ESC, arrows, SHIFT... stay normal
+SCRAMBLE_KEYS = LETTER_KEYS + DIGIT_KEYS     # SPACE, ENTER, BACKSPACE, ESC, SHIFT... stay normal
+ARROW_KEYS = [103, 105, 106, 108]            # up, left, right, down: only swapped among themselves
+ARROW_NAMES = {103: "UP", 105: "LEFT", 106: "RIGHT", 108: "DOWN"}
 KEY_NAMES = {**dict(zip(LETTER_KEYS, "abcdefghijklmnopqrstuvwxyz")), **dict(zip(DIGIT_KEYS, "1234567890"))}
 KEY_CODES = {name: code for code, name in KEY_NAMES.items()}
 KEYBOARD_ROWS = ["1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm"]
@@ -654,11 +648,15 @@ CHEAT_SHEET_NAME = "SCRAMBLED_KEYBOARD.txt"
 
 
 def scrambled_layout():
-    """{key code pressed: key code typed}; letters and digits mixed, no key stays itself."""
-    shuffled = SCRAMBLE_KEYS[:]
-    while any(a == b for a, b in zip(SCRAMBLE_KEYS, shuffled)):
-        random.shuffle(shuffled)
-    return dict(zip(SCRAMBLE_KEYS, shuffled))
+    """{key code pressed: key code typed}; letters and digits mixed, the arrows among
+    themselves, and no key stays itself."""
+    mapping = {}
+    for keys in (SCRAMBLE_KEYS, ARROW_KEYS):
+        shuffled = keys[:]
+        while any(a == b for a, b in zip(keys, shuffled)):
+            random.shuffle(shuffled)
+        mapping.update(zip(keys, shuffled))
+    return mapping
 
 
 def overlay_text(mapping):
@@ -668,7 +666,8 @@ def overlay_text(mapping):
     lines = ["YOUR KEYBOARD HAS BEEN SCRAMBLED!",
              "Letters and numbers type something else now. This file disappears",
              "when the attack is over and your keyboard is normal again.",
-             "SPACE, ENTER, BACKSPACE, ESC, SHIFT and the arrows still work normally.",
+             "SPACE, ENTER, BACKSPACE, ESC and SHIFT still work normally.",
+             "The ARROW keys are swapped among themselves (see below).",
              "",
              "THE KEYBOARD   (top: the key you press   bottom: what it types now)",
              ""]
@@ -676,6 +675,10 @@ def overlay_text(mapping):
         lines.append(" " * indent + " ".join(f"[{name.upper()}]" for name in row))
         lines.append((" " * indent + " ".join(f" {typed(name)} " for name in row)).rstrip())
         lines.append("")
+    lines += ["THE ARROW KEYS   (the arrow you press -> where it goes now)", ""]
+    for code in ARROW_KEYS:
+        lines.append(f"  {ARROW_NAMES[code]:<6} -> {ARROW_NAMES[mapping.get(code, code)]}")
+    lines.append("")
     pressed = {KEY_NAMES[mapping.get(code, code)]: KEY_NAMES[code] for code in SCRAMBLE_KEYS}
     lines += ["TO TYPE ...  PRESS ...", ""]
     wanted = list("abcdefghijklmnopqrstuvwxyz1234567890")
@@ -915,6 +918,96 @@ def write_event(fd, kind, code, value):
 
 
 # =========================
+# CURSOR (the mouse pointer keeps drifting)
+# =========================
+EV_REL = 0x02
+REL_X, REL_Y = 0x00, 0x01
+UI_SET_RELBIT = 0x40045566
+BTN_LEFT, BTN_RIGHT = 0x110, 0x111
+MOUSE_NAME = b"battle-drifting-mouse"
+CURSOR_SPEED = 25.0         # pixels per second the pointer drifts
+CURSOR_TURN = 0.6           # how much the drift direction wanders (radians per second, at most)
+CURSOR_STEP = 0.03          # seconds between the small pushes
+
+
+def make_virtual_mouse():
+    fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+    for bit in (EV_KEY, EV_REL, EV_SYN):
+        fcntl.ioctl(fd, UI_SET_EVBIT, bit)
+    for code in (BTN_LEFT, BTN_RIGHT):          # buttons, so the desktop sees a mouse
+        fcntl.ioctl(fd, UI_SET_KEYBIT, code)
+    for code in (REL_X, REL_Y):
+        fcntl.ioctl(fd, UI_SET_RELBIT, code)
+    setup = struct.pack("80sHHHHI", MOUSE_NAME, 0x03, 0x1234, 0x5679, 1, 0) + bytes(4 * 64 * 4)
+    os.write(fd, setup)
+    fcntl.ioctl(fd, UI_DEV_CREATE)
+    time.sleep(0.3)
+    return fd
+
+
+class CursorDrift:
+    """A second, invisible mouse that keeps pushing the pointer a little in a slowly
+    wandering direction. The real mouse still works: it just has to fight the drift."""
+
+    def __init__(self):
+        self.active = False
+        self.lock = threading.Lock()
+        self.thread = None
+
+    def start(self):
+        if fcntl is None or not os.path.exists("/dev/uinput"):
+            return {"ok": False, "error": "CURSOR_ATTACK_NEEDS_A_PI"}
+        with self.lock:
+            self.active = True
+            if self.thread is None:
+                self.thread = threading.Thread(target=self._run, daemon=True)
+                self.thread.start()
+        return {"ok": True}
+
+    def stop(self):
+        with self.lock:
+            self.active = False
+
+    def stop_all(self):
+        with self.lock:
+            self.active = False
+            thread = self.thread
+        if thread:
+            thread.join(timeout=2)
+
+    def _run(self):
+        fd = None
+        try:
+            fd = make_virtual_mouse()
+            angle = random.uniform(0, 2 * math.pi)
+            carry_x = carry_y = 0.0
+            while True:
+                with self.lock:
+                    if not self.active:
+                        self.thread = None
+                        return
+                angle += random.uniform(-CURSOR_TURN, CURSOR_TURN) * CURSOR_STEP
+                carry_x += math.cos(angle) * CURSOR_SPEED * CURSOR_STEP
+                carry_y += math.sin(angle) * CURSOR_SPEED * CURSOR_STEP
+                dx, dy = int(carry_x), int(carry_y)
+                if dx or dy:
+                    carry_x -= dx
+                    carry_y -= dy
+                    write_event(fd, EV_REL, REL_X, dx)
+                    write_event(fd, EV_REL, REL_Y, dy)
+                    write_event(fd, EV_SYN, 0, 0)
+                time.sleep(CURSOR_STEP)
+        except Exception as exc:
+            print(f"[CURSOR] error: {exc}")
+            with self.lock:
+                self.active = False
+                self.thread = None
+        finally:
+            if fd is not None:
+                destroy_virtual_keyboard(fd)
+
+
+# =========================
 # ATTACKS / ACTIONS
 # =========================
 def run_command(command):
@@ -949,6 +1042,7 @@ def active_effects():
 
 SCREEN_TURNER = ScreenTurner()
 KEYBOARD = Keyboard()
+CURSOR_DRIFT = CursorDrift()
 
 
 def start_effect(effect):
@@ -963,6 +1057,8 @@ def start_effect(effect):
         return KEYBOARD.start("off")
     if effect == "SCRAMBLE":
         return KEYBOARD.start("scramble")
+    if effect == "CURSOR":
+        return CURSOR_DRIFT.start()
     return {"ok": False, "error": "UNKNOWN_EFFECT"}
 
 
@@ -978,6 +1074,8 @@ def undo(effect):
         KEYBOARD.stop("off")
     elif effect == "SCRAMBLE":
         KEYBOARD.stop("scramble")
+    elif effect == "CURSOR":
+        CURSOR_DRIFT.stop()
 
 
 def restore_all():
@@ -990,6 +1088,7 @@ def restore_all():
         undo(effect)
     SCREEN_TURNER.stop_all()
     KEYBOARD.stop_all()
+    CURSOR_DRIFT.stop_all()
 
 
 def effects_timer_loop():
@@ -1081,207 +1180,121 @@ VIRUS_SCREEN = VirusScreen()
 
 
 # =========================
-# SAVING YOURSELF (task windows)
+# DEFENDING: a task before the attack lands, or a duel
 # =========================
-VIRUS_SAVE_SECONDS = 60       # time to finish the task that cures the virus
-EFFECT_LABEL = {"SCREEN_OFF": "SCREEN", "FLIP": "FLIP", "ROTATE": "ROTATE",
-                "KEYBOARD_OFF": "KEYBOARD", "SCRAMBLE": "LAYOUT", "VIRUS": "the VIRUS"}
+SAVE_TASK_SECONDS = 30        # time to win the task that stops an attack (after its 5 s intro)
+EFFECT_LABEL = {"SCREEN_OFF": "SCREEN", "FLIP": "FLIP", "ROTATE": "ROTATE", "KEYBOARD_OFF": "KEYBOARD",
+                "SCRAMBLE": "LAYOUT", "CURSOR": "CURSOR", "VIRUS": "VIRUS"}
+DEFENDING = threading.Lock()  # held while a task or duel window is open: one attack at a time
 
 
-class SaveTasks:
-    """When an attack lands, pop up a task window on this Pi's desktop. Win it
-    and the attack ends early. One try per attack, one window at a time."""
-
-    def __init__(self):
-        self.busy = False
-        self.lock = threading.Lock()
-
-    def offer(self, effect, ends_at):
-        task = battle_games.save_task(effect)
-        if task is None:
-            return
-        with self.lock:
-            if self.busy:
-                return
-            self.busy = True
-        threading.Thread(target=self._run, args=(effect, task, ends_at), daemon=True).start()
-
-    def _run(self, effect, task, ends_at):
-        try:
-            # the window first shows its 5 s intro; the task gets the rest of the attack time
-            seconds = max(3, int(ends_at - time.time() - 1 - battle_games.INTRO_SECONDS))
-            tier = battle_games.ATTACK_TIER.get(effect, 1)
-            title = f"SAVE YOURSELF from {EFFECT_LABEL.get(effect, effect)}"
-            command = as_desktop_user([sys.executable, GAMES_SCRIPT, "task", task, str(tier), str(seconds), title])
-            if command is None:
-                return
-            print(f"[SAVE] {task} task offered against {effect} ({seconds}s)")
-            with open(GAMES_LOG, "a") as log:
-                process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=log, text=True)
-                try:
-                    output, _ = process.communicate(timeout=seconds + battle_games.INTRO_SECONDS + 10)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    return
-            if "WIN" in output:
-                saved(effect)
-            elif "NO_PYGAME" in output:
-                print("[SAVE] pygame is missing: sudo apt install python3-pygame")
-        except OSError as exc:
-            print(f"[SAVE] could not open the task window: {exc}")
-        finally:
-            with self.lock:
-                self.busy = False
+def clean_name(name):
+    return "".join(c for c in str(name) if c in NAME_CHARACTERS).strip()[:32] or "someone"
 
 
-SAVE_TASKS = SaveTasks()
-
-
-# =========================
-# DUELS (someone challenged this Pi)
-# =========================
-class Duels:
-    """Opens the duel window here when another player challenges this Pi.
-    The challenger's Pi runs the game; this window joins it."""
-
-    def __init__(self):
-        self.busy = False
-        self.virus_from_duel = False
-        self.lock = threading.Lock()
-
-    def start(self, game, host_ip, tier, seed, label, challenger):
-        with self.lock:
-            if self.busy:
-                return False
-            self.busy = True
-        threading.Thread(target=self._run, args=(game, host_ip, tier, seed, label, challenger), daemon=True).start()
-        return True
-
-    def _run(self, game, host_ip, tier, seed, label, challenger):
-        try:
-            command = as_desktop_user([sys.executable, GAMES_SCRIPT, "duel", game, "guest", host_ip,
-                                       str(tier), str(seed), label, challenger])
-            if command is None:
-                print("[DUEL] no desktop session to open the duel in")
-                return
-            print(f"[DUEL] {challenger} challenges you: {game.upper()}, the loser gets {label}")
-            with open(GAMES_LOG, "a") as log:
-                process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=log, text=True)
-                try:
-                    output, _ = process.communicate(timeout=300)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    return
-            print(f"[DUEL] result for you: {output.strip() or 'nothing'}")
-        except OSError as exc:
-            print(f"[DUEL] could not open the duel window: {exc}")
-        finally:
-            with self.lock:
-                self.busy = False
-
-
-DUELS = Duels()
-
-
-def saved(effect):
-    """The player won their save task."""
+def land(effect, by, by_ip):
+    """The attack hits this Pi (task lost or duel lost). The virus is kept by the referee."""
     if effect == "VIRUS":
-        print("[SAVE] task won - the virus is cured")
-        REFEREE.report("SAVE", PLAYER_NAME, "self", True, what="VIRUS")
+        print(f"[HIT] the VIRUS from {by} got you")
         return
+    seconds = EFFECT_SECONDS[effect]
     with EFFECTS_LOCK:
-        active = EFFECTS.pop(effect, None) is not None
-        remaining = sorted(EFFECTS)
-    if active:
-        print(f"[SAVE] task won - {effect} undone")
-        undo(effect)
-        REFEREE.report("SAVE", PLAYER_NAME, "self", True, remaining, what=effect)
+        already = effect in EFFECTS
+    result = {"ok": True} if already else start_effect(effect)
+    if result.get("ok"):
+        with EFFECTS_LOCK:
+            EFFECTS[effect] = time.time() + seconds      # hit again while it runs: the time restarts
+        print(f"[HIT] {effect} from {by} for {seconds}s")
+    else:
+        print(f"[HIT] {effect} from {by} did not work: {result.get('error') or result.get('stderr')}")
+    REFEREE.report(effect, by, by_ip, bool(result.get("ok")))
 
 
-# =========================
-# THE CODE HUNT (secret code in the hideout folder)
-# =========================
-CODE_LOCK = threading.Lock()
+def tell_result(attack_id, result):
+    """Tell the referee how the defence went; it pays out the points."""
+    if attack_id and REFEREE.address and PLAYER_ID:
+        tcp_request(REFEREE.address, {"type": "RESULT", "pid": PLAYER_ID, "id": attack_id, "result": result})
 
 
-def new_code():
-    return "".join(random.choice(CODE_CHARACTERS) for _ in range(6))
+def run_window(command, timeout):
+    """Run a task or duel window as the desktop user. Returns its last output line (WIN, LOSE...)."""
+    with open(GAMES_LOG, "a") as log:
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=log, text=True)
+        try:
+            output, _ = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            return None
+    lines = output.strip().splitlines()
+    return lines[-1].strip() if lines else ""
 
 
-def give_to_owner(path):
-    """Files the agent (root) creates belong to whoever owns the game folder."""
+def defend_with_task(effect, attack_id, by, by_ip):
+    """A task BEFORE the attack lands. Win: no attack, and the points. Lose: it hits."""
     try:
-        info = os.stat(HERE)
-        os.chown(path, info.st_uid, info.st_gid)
-    except (OSError, AttributeError):
-        pass
-
-
-def hideout_files():
-    """(path, text) of every small text file in the hideout, links not followed."""
-    found = []
-    root = os.path.realpath(HIDEOUT)
-    for folder, _, files in os.walk(root, followlinks=False):
-        for name in files:
-            path = os.path.join(folder, name)
+        task = battle_games.save_task(effect, active_effects())
+        tier = battle_games.ATTACK_TIER[effect]
+        title = f"STOP {by}'s {EFFECT_LABEL[effect]}"
+        command = as_desktop_user([sys.executable, GAMES_SCRIPT, "task", task, str(tier),
+                                   str(SAVE_TASK_SECONDS), title])
+        outcome = None
+        if command is None:
+            print("[DEFEND] no desktop session to show the task in")
+        else:
+            print(f"[DEFEND] {task} task against {by}'s {effect}")
             try:
-                if os.path.islink(path) or not os.path.isfile(path) or os.path.getsize(path) > 65536:
-                    continue
-                with open(path, "r", encoding="utf-8", errors="replace") as file:
-                    found.append((path, file.read()))
-            except OSError:
-                continue
-    return found
+                outcome = run_window(command, SAVE_TASK_SECONDS + battle_games.INTRO_SECONDS + 15)
+            except OSError as exc:
+                print(f"[DEFEND] could not open the task window: {exc}")
+            if outcome == "NO_PYGAME":
+                print("[DEFEND] pygame is missing: sudo apt install python3-pygame")
+        if outcome == "WIN":
+            print(f"[DEFEND] task won - {by}'s {effect} is stopped")
+            tell_result(attack_id, "defended")
+        else:
+            land(effect, by, by_ip)
+            tell_result(attack_id, "hit")
+    finally:
+        DEFENDING.release()
 
 
-def setup_hideout():
-    """Make sure the hideout exists and that the code is hidden in it somewhere."""
-    global SECRET_CODE
-    with CODE_LOCK:
-        if not os.path.isdir(HIDEOUT):
-            os.makedirs(HIDEOUT, exist_ok=True)
-            give_to_owner(HIDEOUT)
-        if not SECRET_CODE:
-            SECRET_CODE = new_code()
-            save_local_player()
-        if not any(SECRET_CODE in text for _, text in hideout_files()):
-            path = os.path.join(HIDEOUT, "notes.txt")
-            with open(path, "a", encoding="utf-8") as file:
-                file.write(f"my code: {SECRET_CODE}\n")
-            give_to_owner(path)
-            print(f"[CODE] your code {SECRET_CODE} was not hidden yet: it is now in hideout/notes.txt."
-                  " Hide it somewhere sneakier!")
+def defend_with_duel(effect, attack_id, by, by_ip, game, tier, seed):
+    """A duel against the attacker: their Pi runs the game, this window joins it.
+    The loser gets the attack."""
+    try:
+        command = as_desktop_user([sys.executable, GAMES_SCRIPT, "duel", game, "guest", by_ip,
+                                   str(tier), str(seed), EFFECT_LABEL[effect], by])
+        outcome = None
+        if command is None:
+            print("[DUEL] no desktop session to open the duel in")
+        else:
+            print(f"[DUEL] {by} attacks with {effect}: a {game.upper()} duel, the loser gets it")
+            try:
+                outcome = run_window(command, 300)
+            except OSError as exc:
+                print(f"[DUEL] could not open the duel window: {exc}")
+        print(f"[DUEL] result for you: {outcome or 'nothing'}")
+        if outcome == "WIN":
+            tell_result(attack_id, "duel_won")          # the attacker gets their own attack
+        elif outcome == "LOSE":
+            land(effect, by, by_ip)
+            tell_result(attack_id, "duel_lost")
+        elif outcome == "DRAW":
+            tell_result(attack_id, "draw")              # nobody is hit
+        else:
+            tell_result(attack_id, "cancel")            # the duel never happened: points back
+    finally:
+        DEFENDING.release()
 
 
-def change_code():
-    """Someone used the code: it changes, and the new one goes where the old one was."""
-    global SECRET_CODE
-    with CODE_LOCK:
-        old, SECRET_CODE = SECRET_CODE, new_code()
-        for path, text in hideout_files():
-            if old in text:
-                try:
-                    with open(path, "w", encoding="utf-8") as file:
-                        file.write(text.replace(old, SECRET_CODE))
-                except OSError:
-                    pass
-        save_local_player()
-    setup_hideout()
-    print(f"[CODE] someone found your code! New code: {SECRET_CODE} (in the same hiding place)")
-
-
-def hideout_path(relative):
-    """A path inside the hideout, or None.
-    This is the ONLY place a path from a request is used: read-only, and it can
-    never point outside the hideout (no '..', no links leading out)."""
-    relative = str(relative or "").replace("\\", "/").strip().strip("/")
-    if len(relative) > 200:
-        return None
-    root = os.path.realpath(HIDEOUT)
-    full = os.path.realpath(os.path.join(root, relative))
-    if full != root and not full.startswith(root + os.sep):
-        return None
-    return full
+def apply_duel_loss(hit):
+    """This player attacked someone and lost the duel: their own attack hits them."""
+    effect = str(hit.get("action", ""))
+    if effect in EFFECT_SECONDS:
+        print(f"[DUEL] you lost the duel: your own {effect} hits you")
+        land(effect, clean_name(hit.get("by", "?")), "")
+    if REFEREE.address and PLAYER_ID:
+        tcp_request(REFEREE.address, {"type": "HIT_DONE", "pid": PLAYER_ID, "id": hit.get("id")})
 
 
 def is_self(attacker, same_machine):
@@ -1313,35 +1326,42 @@ def check_allowed(action, attacker_ip):
     return "MODE_NOT_BUILT"
 
 
-def check_code(req):
-    """None if there is no code or it is right; an error if it is wrong."""
-    if not req["code"]:
-        return None
-    return None if req["code"] == SECRET_CODE else "WRONG_CODE"
-
-
 def make_attack(effect):
+    """Someone attacks this Pi. The referee checks the points and flips the coin;
+    then this Pi opens the task or the duel. The attack lands only if we lose."""
     def attack(attacker, attacker_ip, same_machine, req):
-        error = check_code(req)
-        if error:
-            return {"ok": False, "error": error}
-        seconds = EFFECT_SECONDS[effect]
-        print(f"[ATTACK] {effect} from {attacker} for {seconds}s")
-        with EFFECTS_LOCK:
-            already = effect in EFFECTS
-        result = {"ok": True} if already else start_effect(effect)
-        if result["ok"]:
-            with EFFECTS_LOCK:
-                # A second attack while it is still active restarts the timer.
-                EFFECTS[effect] = time.time() + seconds
-                ends_at = EFFECTS[effect]
-            result["seconds"] = seconds
-            if req["code"]:
-                change_code()
-            if not already and not req["duel"]:
-                SAVE_TASKS.offer(effect, ends_at)
-        REFEREE.report(effect, attacker, attacker_ip, result["ok"])
-        return result
+        if is_self(attacker, same_machine) and not DEBUG:
+            return {"ok": False, "error": "YOU_CANNOT_ATTACK_YOURSELF"}
+        if not DEFENDING.acquire(blocking=False):
+            return {"ok": False, "error": "TARGET_IS_BUSY_DEFENDING"}
+        by = clean_name(attacker)
+        if REFEREE.address and PLAYER_ID:
+            reply = tcp_request(REFEREE.address, {"type": "ATTACK", "pid": PLAYER_ID, "action": effect,
+                                                  "attacker": by, "attacker_ip": attacker_ip})
+            reply = reply or {"ok": False, "error": "REFEREE_DID_NOT_ANSWER"}
+        elif DEBUG:
+            reply = {"ok": True, "id": None, "price": 0,
+                     "way": "duel" if random.random() < battle_games.DUEL_CHANCE else "task"}
+        else:
+            reply = {"ok": False, "error": "NO_REFEREE_GAME_PAUSED"}
+        if not reply.get("ok"):
+            DEFENDING.release()
+            return {key: reply[key] for key in ("ok", "error", "points", "price") if key in reply}
+        way = "duel" if reply.get("way") == "duel" else "task"
+        answer = {"ok": True, "way": way, "price": reply.get("price", 0), "points": reply.get("points")}
+        print(f"[ATTACK] {effect} from {by}: {way}")
+        if way == "duel":
+            wanted = req["what"].lower()                   # testing: the attacker may pick the duel
+            game = wanted if wanted in battle_games.DUELS else battle_games.pick_duel()
+            seed = random.randrange(1, 1 << 30)
+            tier = battle_games.ATTACK_TIER[effect]
+            answer.update(game=game, seed=seed, tier=tier)
+            threading.Thread(target=defend_with_duel, daemon=True,
+                             args=(effect, reply.get("id"), by, attacker_ip, game, tier, seed)).start()
+        else:
+            threading.Thread(target=defend_with_task, daemon=True,
+                             args=(effect, reply.get("id"), by, attacker_ip)).start()
+        return answer
     return attack
 
 
@@ -1362,68 +1382,6 @@ def recover(attacker, attacker_ip, same_machine, req):
     undo(what)
     REFEREE.report("RECOVER", attacker, attacker_ip, True, remaining)
     return {"ok": True, "recovered": what, "still_active": remaining}
-
-
-def virus(attacker, attacker_ip, same_machine, req):
-    """The referee keeps the infection; the overlay follows what it says."""
-    error = check_code(req)
-    if error:
-        return {"ok": False, "error": error}
-    print(f"[ATTACK] VIRUS from {attacker}")
-    if REFEREE.address is None or not PLAYER_ID:
-        return {"ok": False, "error": "NO_REFEREE_GAME_PAUSED"}
-    reply = tcp_request(REFEREE.address, {"type": "EVENT", "pid": PLAYER_ID, "action": "VIRUS",
-                                          "attacker": attacker, "attacker_ip": attacker_ip, "ok": True})
-    if not reply:
-        return {"ok": False, "error": "REFEREE_DID_NOT_ANSWER"}
-    if not reply.get("counted"):
-        return {"ok": False, "error": reply.get("error", "NOT_COUNTED")}
-    if req["code"]:
-        change_code()
-    if req["duel"]:
-        DUELS.virus_from_duel = True
-    return {"ok": True, "message": "infected"}
-
-
-def hideout_list(attacker, attacker_ip, same_machine, req):
-    path = hideout_path(req["path"])
-    if path is None or not os.path.isdir(path):
-        return {"ok": False, "error": "NO_SUCH_FOLDER"}
-    entries = []
-    for name in sorted(os.listdir(path))[:200]:
-        full = os.path.join(path, name)
-        if os.path.islink(full):
-            continue
-        entries.append(name + "/" if os.path.isdir(full) else name)
-    return {"ok": True, "path": req["path"].strip("/") or "/", "entries": entries}
-
-
-def hideout_read(attacker, attacker_ip, same_machine, req):
-    path = hideout_path(req["path"])
-    if path is None or os.path.islink(path) or not os.path.isfile(path):
-        return {"ok": False, "error": "NO_SUCH_FILE"}
-    with open(path, "rb") as file:
-        data = file.read(HIDEOUT_MAX_READ)
-    return {"ok": True, "path": req["path"], "text": data.decode("utf-8", errors="replace")}
-
-
-def my_code(attacker, attacker_ip, same_machine, req):
-    if not same_machine:
-        return {"ok": False, "error": "ONLY_ON_YOUR_OWN_PI"}
-    setup_hideout()
-    return {"ok": True, "code": SECRET_CODE, "hideout": HIDEOUT}
-
-
-def challenge(attacker, attacker_ip, same_machine, req):
-    """Someone challenges this Pi to a duel. The game name is checked against the
-    fixed list; the challenger's name is cleaned before it is shown."""
-    game = req["what"].lower()
-    if game not in battle_games.DUELS:
-        return {"ok": False, "error": "UNKNOWN_DUEL", "available": sorted(battle_games.DUELS)}
-    challenger = "".join(c for c in attacker if c in NAME_CHARACTERS).strip() or "someone"
-    if not DUELS.start(game, attacker_ip, req["tier"], req["seed"], req["label"], challenger):
-        return {"ok": False, "error": "ALREADY_IN_A_DUEL"}
-    return {"ok": True, "message": f"{game} duel accepted"}
 
 
 def ping(attacker, attacker_ip, same_machine, req):
@@ -1454,6 +1412,7 @@ def status(attacker, attacker_ip, same_machine, req):
         "virus": VIRUS_SCREEN.level,
         "mode": REFEREE.mode or "no referee",
         "referee_status": REFEREE.status or "not connected",
+        "points": REFEREE.points,
     }
 
 
@@ -1466,15 +1425,12 @@ ACTIONS = {
     "ROTATE": make_attack("ROTATE"),
     "KEYBOARD_OFF": make_attack("KEYBOARD_OFF"),
     "SCRAMBLE": make_attack("SCRAMBLE"),
-    "VIRUS": virus,
+    "CURSOR": make_attack("CURSOR"),
+    "VIRUS": make_attack("VIRUS"),
     "RECOVER": recover,
-    "HIDEOUT_LS": hideout_list,
-    "HIDEOUT_CAT": hideout_read,
-    "MYCODE": my_code,
-    "CHALLENGE": challenge,
     "SET_NAME": set_name,
 }
-READ_ONLY_ACTIONS = {"PING", "STATUS", "HIDEOUT_LS", "HIDEOUT_CAT", "MYCODE"}
+READ_ONLY_ACTIONS = {"PING", "STATUS"}
 OWN_PI_ACTIONS = {"SET_NAME"}        # only this Pi's own client; works without a referee
 
 
@@ -1522,12 +1478,6 @@ class BattleHandler(socketserver.StreamRequestHandler):
             same_machine = address.startswith("127.") or address == self.request.getsockname()[0]
             req = {
                 "what": str(request.get("what", "")).upper()[:32],   # only ever compared to fixed names
-                "code": str(request.get("code") or "").strip().upper()[:16],
-                "path": str(request.get("path") or "")[:200],        # only used inside the hideout
-                "duel": bool(request.get("duel")),                   # this attack is the result of a duel
-                "tier": max(1, min(4, int(request.get("tier") or 1))) if str(request.get("tier") or 1).isdigit() else 1,
-                "seed": int(request.get("seed") or 0) if str(request.get("seed") or 0).isdigit() else 0,
-                "label": "".join(c for c in str(request.get("label") or "ATTACK") if c.isalnum() or c in "_ ")[:16],
                 "name": str(request.get("name") or "").strip()[:40],     # SET_NAME only, checked there
             }
             result = ACTIONS[action](attacker, address, same_machine, req)
@@ -1598,16 +1548,16 @@ def start_discovery_server():
 
 
 def test_effect(args):
-    """sudo python3 battle_agent.py test flip|rotate|keyboard|layout [seconds]"""
+    """sudo python3 battle_agent.py test flip|rotate|keyboard|layout|cursor [seconds]"""
     effects = {"flip": ("screen", "flip"), "rotate": ("screen", "rotate"),
-               "keyboard": ("keyboard", "off"), "layout": ("keyboard", "scramble")}
+               "keyboard": ("keyboard", "off"), "layout": ("keyboard", "scramble"), "cursor": ("cursor", None)}
     if not args or args[0] not in effects:
-        print("Usage: sudo python3 battle_agent.py test flip|rotate|keyboard|layout [seconds]")
+        print("Usage: sudo python3 battle_agent.py test flip|rotate|keyboard|layout|cursor [seconds]")
         return
     seconds = float(args[1]) if len(args) > 1 else 8.0
     group, kind = effects[args[0]]
-    target = SCREEN_TURNER if group == "screen" else KEYBOARD
-    result = target.start(kind)
+    target = {"screen": SCREEN_TURNER, "keyboard": KEYBOARD, "cursor": CURSOR_DRIFT}[group]
+    result = target.start(kind) if kind else target.start()
     print(result)
     if not result.get("ok"):
         return
@@ -1639,13 +1589,11 @@ def main():
     HWID = get_hwid()
     print(f"Hardware  : {HWID}")
     REFEREE = resolve_identity()
-    setup_hideout()
     atexit.register(restore_all)   # never leave the screen off when the agent stops
     threading.Thread(target=REFEREE.heartbeat_loop, daemon=True).start()
     threading.Thread(target=effects_timer_loop, daemon=True).start()
 
     print(f"Player    : {'(the client asks for a name)' if NEEDS_NAME else PLAYER_NAME}")
-    print(f"Hideout   : {HIDEOUT}  (your code: {SECRET_CODE})")
     print(f"TCP listen: {HOST}:{PORT}")
     print(f"UDP listen: {HOST}:{DISCOVERY_PORT}")
     print("Actions   :", ", ".join(sorted(ACTIONS.keys())))
