@@ -1781,6 +1781,52 @@ def stop_on_sigterm(*_):
     raise KeyboardInterrupt
 
 
+# =========================
+# WI-FI: a Pi's Wi-Fi power saving makes it doze off between packets, so it loses the
+# referee or drops off the network. The agent (root) switches it off, and keeps it off.
+# =========================
+WIFI_CHECK_EVERY = 60          # seconds; the network manager can switch it back on after a reconnect
+
+
+def find_iw():
+    for path in ("/usr/sbin/iw", "/sbin/iw", "/usr/bin/iw"):
+        if os.path.exists(path):
+            return path
+    return None
+
+
+def wifi_interfaces():
+    try:
+        return sorted(name for name in os.listdir("/sys/class/net")
+                      if os.path.isdir(os.path.join("/sys/class/net", name, "wireless")))
+    except OSError:
+        return []
+
+
+def wifi_power_save_off(quiet=False):
+    """Switch Wi-Fi power saving off on every Wi-Fi interface that has it on."""
+    iw = find_iw()
+    if not iw or not (hasattr(os, "geteuid") and os.geteuid() == 0):
+        return
+    for name in wifi_interfaces():
+        try:
+            state = subprocess.run([iw, "dev", name, "get", "power_save"], capture_output=True,
+                                   text=True, timeout=5).stdout
+            if "on" in state.lower():
+                subprocess.run([iw, "dev", name, "set", "power_save", "off"],
+                               capture_output=True, timeout=5)
+                if not quiet:
+                    print(f"[WIFI] power saving switched off on {name} (keeps the connection awake)")
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
+def wifi_keep_awake_loop():
+    while True:
+        time.sleep(WIFI_CHECK_EVERY)
+        wifi_power_save_off()
+
+
 def main():
     global HWID, REFEREE
     if sys.argv[1:2] == ["test"]:
@@ -1793,6 +1839,8 @@ def main():
     signal.signal(signal.SIGTERM, stop_on_sigterm)
     HWID = get_hwid()
     print(f"Hardware  : {HWID}")
+    wifi_power_save_off()                      # before looking for the referee
+    threading.Thread(target=wifi_keep_awake_loop, daemon=True).start()
     REFEREE = resolve_identity()
     atexit.register(restore_all)   # never leave the screen off when the agent stops
     threading.Thread(target=REFEREE.heartbeat_loop, daemon=True).start()

@@ -113,7 +113,7 @@ Only run **one** referee on a network. Windows even lets two referees start on t
 - Attacking again while an attack is still active restarts its time.
 - **The cursor attack** is only a nuisance: it doesn't make you DOWN, so it can't kill. The pointer still follows your mouse, it just keeps sliding (`CURSOR_SPEED` in `battle_agent.py`).
 - **The layout attack:** every letter and number key types a different letter or number (a number key can type a letter). The arrow keys are swapped only among themselves (UP might become LEFT, LEFT might become RIGHT...), and none stays the same. SPACE, ENTER, BACKSPACE, ESC and SHIFT keep working. While it lasts, `Cheat_sheet.txt` is on the victim's desktop: a picture of the keyboard with what each key types now, a list "to type A, press …" and where each arrow goes. It is removed when the attack ends. Hidden in the list is the secret vaccin line (see below).
-- **The bomb** (a hot potato) goes through the coin flip like any attack. When it lands, a bomb window opens with an **80-second timer**:
+- **The bomb** (a hot potato) goes through the coin flip like any attack. When it lands, a bomb window opens with a **60-second timer**:
   - **Four wires** start on the left (only their very first bit has its own colour; the rest of all four is the same colour), cross and loop, and end on the right: three on EXPLODE, one on DEFUSE. **Click the beginning** of the wire you think ends on DEFUSE. Right: defused, and you get **75% of everything paid for this bomb** (the 12 to send it plus every pass), rounded up. Wrong: it explodes.
   - **Or pass it** left or right (the arrows) to the next living neighbour whose Pi is on. The first pass costs **3** points, each next pass of the same bomb **1 more**. Passing back is allowed. The timer keeps running: the next player gets the time that is left.
   - When it explodes (time up or wrong wire), whoever holds it **dies** and their screen turns black.
@@ -199,6 +199,8 @@ Put the PNG files in an `assets` folder next to `battle_games.py`. Anything miss
 Agent: TCP 5000 (actions), UDP 5001 (player discovery).
 Referee: UDP 5002 (discovery and heartbeats), TCP 5003 (registration and reports).
 If broadcast does not reach the referee on the venue network, add `Environment=BATTLE_REFEREE=<referee ip>` under `[Service]` in `/etc/systemd/system/battle-agent.service` on the Pis.
+
+Wi-Fi: a Pi's Wi-Fi power saving makes it doze off between packets, so it keeps losing the referee ("lost contact") or drops off the network. The agent switches power saving off when it starts and checks again every minute (`WIFI_CHECK_EVERY` in `battle_agent.py`). The agent log shows `[WIFI] power saving switched off` when it did.
 
 ## Trying things on one Pi
 
