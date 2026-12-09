@@ -52,11 +52,11 @@ What a Pi takes from GitHub: `battle_agent.py`, `battle_client.py`, `battle_game
    python3 referee.py --ledger /media/usb/ledger.jsonl
    ```
 
-   On Windows, use `py` instead of `python3`. Then choose the mode, for example `new game versus`. A brand-new referee starts in coop.
+   On Windows, use `py` instead of `python3`. A brand-new referee starts in versus; `new game` (or `new game coop`) starts a fresh game.
 2. Switch on the Pis. Each one updates itself, starts the agent, and opens the client window on the desktop.
 
    If this Pi was used before and not reflashed, the same player continues. After a reflash (and the install line), the client window asks the new person for a name: they become a new player.
-3. In the referee, set the seating order, going around the table:
+3. In the referee, set the seating order, going around the table so that **each next name sits to the right of the one before** (the bomb is passed left and right by this order; `status` shows everyone's left | right neighbours):
 
    ```text
    seat Alice, Bob, Cara
@@ -84,42 +84,50 @@ Only run **one** referee on a network. Windows even lets two referees start on t
 
 ## Points (versus)
 
-- Everyone starts with **5 points**. Every **30 seconds** you are alive (and your Pi is on) you get **+1**.
+- Everyone starts with **5 points**. Every **30 seconds** you are alive (and your Pi is on) you get points: **1 the first time, then 2, then 3**, one more each time (counted from the start of the game, so after 10 minutes everyone alive gets 20 every 30 seconds).
 - An attack **costs points**; stronger attacks cost more (see the table below). Not enough points: the attack isn't sent.
 - When you attack, a coin decides what happens (50/50):
   - **Task:** the defender gets a task. Win it: the attack is stopped and **they get the points you paid**. Lose it: the attack hits them.
   - **Duel:** you play a duel against each other. **The loser gets the attack.** If the defender wins, they get the points you paid and your own attack hits you. If you win, the attack hits them and **you get half your points back** (rounded up).
 - A draw: nobody is hit, nobody gets points. A duel that never starts (the other Pi doesn't join): you get your points back.
-- Someone who is still busy with a task or duel can't be attacked until it is over. You can only be in one duel at a time.
+- You can be hit by several attacks at once: several tasks, duels and bombs can be open on one screen at the same time (task windows are fullscreen, so a newer task covers an older one; duels and bombs open in normal windows).
 - No lives, no revives: dead is dead.
 - `points` in the client shows yours; the prompt shows them too. The referee's `status` lists everyone's.
-- Prices: `ATTACK_PRICE` in `battle_games.py`; start, income and the coin: `POINTS_START`, `POINTS_INCOME`, `POINTS_EVERY`, `DUEL_CHANCE` (same file).
+- Prices: `ATTACK_PRICE` in `battle_games.py`; start, income and the coin: `POINTS_START`, `POINTS_INCOME`, `POINTS_INCOME_STEP`, `POINTS_EVERY`, `DUEL_CHANCE` (same file).
 - In coop the enemy attacks for free and it is always a task.
 
 ## Attacks
 
 | Command | What happens | Lasts | Level | Costs |
 |---|---|---|---|---|
-| `attack screen <name>` | The screen goes off (the desktop stops) | 10 s | 1 | 2 |
+| `attack screen <name>` | The screen blinks off: 2 s off, 2 s on, 3 s off, then back on (the desktop keeps running) | 7 s | 1 | 2 |
 | `attack flip <name>` | The screen turns upside down | 20 s | 1 | 2 |
-| `attack rotate <name>` | The screen turns 90° every 4 seconds | 20 s | 2 | 4 |
-| `attack keyboard <name>` | The keyboard does nothing; the mouse still works | 15 s | 2 | 4 |
-| `attack cursor <name>` | The mouse pointer keeps drifting slowly in a wandering direction | 2 min | 2 | 4 |
-| `attack layout <name>` | Letter and number keys are scrambled together, the arrow keys among themselves; a cheat sheet appears on their desktop | 30 s | 3 | 6 |
-| `attack virus <name>` | The screen slowly turns black, then the player dies | 5 min | 4 | 10 |
+| `attack rotate <name>` | The screen turns 90° every 4 seconds | 10 s | 2 | 5 |
+| `attack keyboard <name>` | The keyboard does nothing; the mouse still works | 10 s | 2 | 5 |
+| `attack cursor <name>` | The mouse pointer keeps drifting slowly in a wandering direction | 2 min | 2 | 5 |
+| `attack layout <name>` | Letter and number keys are scrambled together, the arrow keys among themselves; a cheat sheet appears on their desktop | 1 min | 3 | 6 |
+| `attack bomb <name>` | A bomb window with a timer: cut the right wire or pass it on, or die | 80 s | 3 | 12 |
+| `attack virus <name>` | The screen slowly turns black, then the player dies | 5 min | 4 | 45 |
 
-- The level sets how hard the task or duel is. Durations: `EFFECT_SECONDS` in `battle_agent.py`. Levels: `ATTACK_TIER` in `battle_games.py`.
+- The level sets how hard the task or duel is. Durations: `EFFECT_SECONDS` in `battle_agent.py` (the screen's blink pattern: `SCREEN_BLINKS`). Levels: `ATTACK_TIER` in `battle_games.py`.
 - Attacking again while an attack is still active restarts its time.
 - **The cursor attack** is only a nuisance: it doesn't make you DOWN, so it can't kill. The pointer still follows your mouse, it just keeps sliding (`CURSOR_SPEED` in `battle_agent.py`).
-- **The layout attack:** every letter and number key types a different letter or number (a number key can type a letter). The arrow keys are swapped only among themselves (UP might become LEFT, LEFT might become RIGHT...), and none stays the same. SPACE, ENTER, BACKSPACE, ESC and SHIFT keep working. While it lasts, `SCRAMBLED_KEYBOARD.txt` is on the victim's desktop: a picture of the keyboard with what each key types now, a list "to type A, press …" and where each arrow goes. It is removed when the attack ends.
-- **The virus:** 8 × 6 black blocks appear one at a time over 5 minutes (`VIRUS_DURATION` in the referee). Fully black = dead. After 2 minutes (`VIRUS_SPREAD_AFTER`) it jumps to both seat neighbours, unless they are dead or already infected.
+- **The layout attack:** every letter and number key types a different letter or number (a number key can type a letter). The arrow keys are swapped only among themselves (UP might become LEFT, LEFT might become RIGHT...), and none stays the same. SPACE, ENTER, BACKSPACE, ESC and SHIFT keep working. While it lasts, `Cheat_sheet.txt` is on the victim's desktop: a picture of the keyboard with what each key types now, a list "to type A, press …" and where each arrow goes. It is removed when the attack ends. Hidden in the list is the secret vaccin line (see below).
+- **The bomb** (a hot potato) goes through the coin flip like any attack. When it lands, a bomb window opens with an **80-second timer**:
+  - **Four wires** start on the left (only their very first bit has its own colour; the rest of all four is the same colour), cross and loop, and end on the right: three on EXPLODE, one on DEFUSE. **Click the beginning** of the wire you think ends on DEFUSE. Right: defused, and you get **75% of everything paid for this bomb** (the 12 to send it plus every pass), rounded up. Wrong: it explodes.
+  - **Or pass it** left or right (the arrows) to the next living neighbour whose Pi is on. The first pass costs **3** points, each next pass of the same bomb **1 more**. Passing back is allowed. The timer keeps running: the next player gets the time that is left.
+  - When it explodes (time up or wrong wire), whoever holds it **dies** and their screen turns black.
+  - Several bombs can be around at once, also several windows on one screen. Closing a bomb window doesn't help: it opens again.
+  - Its tasks and duels are level 3. Prices and the timer: `SPECIAL_PRICE` and the `BOMB_...` settings in `battle_games.py`. Try the window: `python3 battle_games.py bomb 123 80 3` on the Pi's desktop.
+- **The virus:** 8 × 6 black blocks appear one at a time over 5 minutes (`VIRUS_DURATION` in the referee). Fully black = dead. After 2 minutes (`VIRUS_SPREAD_AFTER`) it jumps to both seat neighbours, unless they are dead, already infected or vaccinated.
+- **The secret vaccin** (don't tell the players): the layout attack's cheat sheet has the line `VACCIN -> there_is_no_virus` hidden among the keys, and the Brawl duel's intro hides it as a fake move (`[vaccin] there_is_no_virus`) in its wall of moves. Typing `there_is_no_virus` in the client (not in its help) opens a small window to buy the vaccin. It needs at least **60 points** and takes **all** your points. It cures the virus if you have it and makes you **immune** for the rest of the game (virus attacks on you are refused, and it doesn't spread to you). The price: you can **no longer defuse bombs** (clicking the wires does nothing), so passing it on is your only way out. The referee's `status` shows IMMUNE. Settings: `VACCIN_PRICE` and `VACCIN_COMMAND` in `battle_games.py`. Note: the GitHub repository is public, so anyone who reads the code can find it.
 - Dead players cannot attack. When the agent stops or a new game starts, everything is restored.
 
 ## Tasks
 
 Every task window and duel starts with an **intro screen**: the game's name, a short explanation (with the real numbers for this difficulty, or which side you are in a duel), the controls as key caps and a 5-second countdown. Each game's keys are in its `CONTROLS` list in `battle_games.py`. The game begins at 0. The length is `INTRO_SECONDS` in `battle_games.py`. A task's own time limit starts after the intro.
 
-Task and duel windows open **fullscreen**: on a Pi 3 that runs at about 60 frames per second, while a big normal window manages only about 19. Press **Esc** to close one (that counts as giving up). For a normal window, on a laptop for example, start the agent or client with `BATTLE_WINDOWED=1`.
+Task windows open **fullscreen**: on a Pi 3 that runs at about 60 frames per second, while a big normal window manages only about 19. **Duels open in a normal 640 × 480 window** that you can drag around; several duels can be open at once and the attacker can keep typing in the client while dueling (`DUEL_SCALE` in `battle_games.py`). The graphics chip enlarges the duel picture, like in fullscreen; how smooth it is on a Pi 3 is not measured yet. Press **Esc** to close a task or duel (that counts as giving up). For a normal task window, on a laptop for example, start the agent or client with `BATTLE_WINDOWED=1`.
 
 **When the coin says task**, a task window pops up on the defender's screen **before** the attack lands. They have 30 seconds after the intro (`SAVE_TASK_SECONDS` in `battle_agent.py`). Win it and the attack never happens; lose it, close it or let the time run out, and it hits. If their keyboard is already off, the task is one of the mouse-only ones (simon, odd one out, steady hand). The attacker doesn't play a task.
 
@@ -156,7 +164,7 @@ For testing you can choose the duel: put its name at the end, like `attack flip 
 | **Mazewalkers** | ARROWS push you (ice: you keep sliding) | Same maze for both (9 × 5 cells), you see each other. Touch a wall and you're out; reach the yellow flag first. If the other one crashes, you win |
 | **Hidnogg** | ARROWS move, UP jump, SPACE stab | 5 screens; you start in the middle. The attacker runs right, the defender runs left. One stab kills (back after 2.5 s). Only whoever made the last kill may run on to the next screen; run off the last one to win. Swords that meet bounce off |
 
-The attacker's Pi runs the duel and the defender's Pi joins over **TCP port 5004**.
+The attacker's Pi runs the duel and the defender's Pi joins over TCP: each duel gets its own port from **5004-5053**, so one Pi can host several duels at once.
 
 ## Pixel art
 
@@ -165,7 +173,7 @@ Put the PNG files in an `assets` folder next to `battle_games.py`. Anything miss
 
 ## Rules (top of `referee.py`, guesses, tune them)
 
-- While any attack is active the player is **DOWN**. Down for longer than `DEATH_AFTER` (90 s) means **DEAD**, so only continuous attacks kill (and the virus).
+- While any attack is active the player is **DOWN** (the referee's `status` shows for how long). Being down never kills: only the **virus** and the **bomb** do.
 - Recovering another player never counts from your own Pi. The agent and the referee both check where the request came from.
 - Coop: the plant loses up to `PLANT_DRAIN_PER_MINUTE` (2) health per minute, scaled by the share of players who are down or dead. When nobody is left standing, a `FINAL_COUNTDOWN` (45 s) starts. Any player getting back up cancels it. The mechanism hook does nothing yet (`MECHANISM_ENABLED = False`).
 - A Pi that is switched off while alive counts as absent, not dead.
@@ -175,9 +183,9 @@ Put the PNG files in an `assets` folder next to `battle_games.py`. Anything miss
 | Command | What it does |
 |---|---|
 | `status` | Show the players, the mode, and the plant or the winner |
-| `new game coop` / `new game versus` | Start a new game in that mode (asks for `yes`) |
+| `new game` / `new game versus` / `new game coop` | Start a new game, versus unless you name coop (asks for `yes`) |
 | `mode` | Show the current mode |
-| `seat A, B, C` | Set the seating order |
+| `seat A, B, C` | Set the seating order (each next name sits to the right of the one before) |
 | `rename Old -> New` | Rename a player |
 | `revive Name` | Bring a down or dead player back |
 | `log [n]` | Show the last n ledger lines |
@@ -196,6 +204,7 @@ If broadcast does not reach the referee on the venue network, add `Environment=B
 Stop the service first (`sudo systemctl stop battle-agent`; it starts again at the next boot, or with `start`). Screen and keyboard effects, over SSH, without the game running. Each one restores itself after 8 seconds (or add a number of seconds):
 
 ```bash
+sudo python3 battle_agent.py test screen
 sudo python3 battle_agent.py test flip
 sudo python3 battle_agent.py test rotate
 sudo python3 battle_agent.py test keyboard

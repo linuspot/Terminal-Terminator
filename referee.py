@@ -18,7 +18,7 @@ The referee is the memory of the game. It:
     the player dies; after VIRUS_SPREAD_AFTER it jumps to the seat neighbours
   - coop: drains the plant's health and runs the final countdown
   - versus: declares the last player standing the winner
-  - keeps everyone's POINTS (versus): +1 every 30 s while not dead; attacks
+  - keeps everyone's POINTS (versus): every 30 s while not dead 1, then 2, 3...; attacks
     cost points; it flips the coin for every attack (task for the defender, or
     a duel) and pays out the result
   - writes every event to a JSON-lines ledger and rebuilds from it on startup
@@ -63,7 +63,7 @@ NAME_CHARACTERS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ012345678
 # Game modes. "versus teams" is listed but not built yet.
 MODES = ["coop", "versus", "versus teams"]
 MODES_BUILT = ["coop", "versus"]
-DEFAULT_MODE = "coop"
+DEFAULT_MODE = "versus"
 
 # Attacks that make a player DOWN while they last (they undo themselves on the Pi).
 # CURSOR is not one of them: a drifting mouse is a nuisance, you can still play.
@@ -76,7 +76,6 @@ ATTACK_FORGOTTEN_AFTER = 900.0  # seconds: an attack nobody reported a result fo
 # =========================
 STALE_HEARTBEAT = 2.0          # seconds after going down in which "no attacks" heartbeats are ignored
 OFFLINE_AFTER = 6.0           # seconds without a heartbeat before a Pi counts as offline
-DEATH_AFTER = 90.0             # seconds a player may stay down before they die
 PLANT_DRAIN_PER_MINUTE = 2.0   # coop: health lost per minute when EVERY player is down/dead
 FINAL_COUNTDOWN = 45.0         # coop: seconds from "last Pi fell" to the plant dying
 VIRUS_DURATION = 300.0         # seconds from infection to a fully black screen (= dead)
@@ -195,6 +194,8 @@ class Game:
         self.over = False
         self.winner = None    # versus: pid of the last player standing
         self.income_clock = 0.0
+        self.income_round = 0     # how many payouts this game had: the next one pays one more
+        self.bombs = {}       # bomb id -> {"id", "holder", "seed", "deadline" (game time), "pot", "passes", "by"}
 
     # ---------- events ----------
     def emit(self, event_type, quiet=False, **fields):
@@ -229,6 +230,8 @@ class Game:
                 "virus_by": None,
                 "virus_spread": False,
                 "points": battle_games.POINTS_START,
+                "blackout": False,     # killed by a bomb: the screen stays black
+                "immune": False,       # bought the vaccin: no virus any more, but can't defuse bombs
             }
             # A new player on a reflashed Pi sits where the previous one sat.
             old = event.get("takes_seat_of")
@@ -251,9 +254,14 @@ class Game:
             if kind == "revive":
                 player["virus_since"] = None
                 player["virus_spread"] = False
+                player["blackout"] = False
         elif kind == "infected" and player:
             player["virus_since"] = float(event.get("gt", self.game_time))
             player["virus_by"] = event.get("by")
+            player["virus_spread"] = False
+        elif kind == "vaccinated" and player:
+            player["immune"] = True
+            player["virus_since"] = None
             player["virus_spread"] = False
         elif kind == "virus_spread" and player:
             player["virus_spread"] = True
@@ -265,6 +273,8 @@ class Game:
             player["deaths"] += 1
             player["died_at"] = event.get("t")
             player["down_since"] = None
+            if event.get("cause") == "bomb":
+                player["blackout"] = True
         elif kind == "countdown_start":
             self.countdown = float(event.get("seconds", FINAL_COUNTDOWN))
         elif kind == "countdown_cancel":
@@ -280,11 +290,24 @@ class Game:
             self.over = True
             self.winner = pid
         elif kind == "income":
+            if "round" in event:
+                self.income_round = int(event["round"])
             for receiver in event.get("pids", []):
                 if receiver in self.players:
                     self.players[receiver]["points"] += int(event.get("amount", 1))
-        elif kind in ("attack", "defended", "duel_won", "refund") and player:
-            player["points"] += int(event.get("points", 0))      # negative for "attack"
+        elif kind == "bomb":
+            self.bombs[event["id"]] = {"id": event["id"], "holder": pid, "seed": event.get("seed"),
+                                       "deadline": float(event.get("deadline", 0)), "pot": int(event.get("pot", 0)),
+                                       "passes": 0, "by": event.get("by")}
+        elif kind == "bomb_pass" and event.get("id") in self.bombs:
+            bomb = self.bombs[event["id"]]
+            bomb["holder"] = event.get("to")
+            bomb["passes"] += 1
+            bomb["pot"] += -int(event.get("points", 0))
+        elif kind in ("bomb_defused", "bomb_exploded"):
+            self.bombs.pop(event.get("id"), None)
+        if kind in ("attack", "defended", "duel_won", "refund", "bomb_pass", "bomb_defused", "vaccinated") and player:
+            player["points"] += int(event.get("points", 0))      # negative for "attack" and "bomb_pass"
 
     def describe(self, event):
         kind = event.get("type")
@@ -306,7 +329,21 @@ class Game:
         if kind == "revive":
             return f"{name} revived by the referee"
         if kind == "death":
-            return f"{name} DIED" + (" (virus)" if event.get("cause") == "virus" else "")
+            return f"{name} DIED" + {"virus": " (virus)", "bomb": " (bomb)"}.get(event.get("cause"), "")
+        if kind == "bomb":
+            return f"{name} has a BOMB (from {event.get('by')}) - {int(battle_games.BOMB_SECONDS)}s"
+        if kind == "bomb_pass":
+            return f"{name} passes a bomb {str(event.get('side', '')).lower()} to {self.name_of(event.get('to'))} ({-int(event.get('points', 0))} points)"
+        if kind == "vaccinated":
+            cured = " (and is cured)" if event.get("cured") else ""
+            return f"{name} bought the VACCIN for {-int(event.get('points', 0))} points{cured}"
+        if kind == "bomb_defused":
+            return f"{name} DEFUSED a bomb, +{event.get('points')} points"
+        if kind == "bomb_exploded":
+            how = "cut the wrong wire" if event.get("reason") == "wire" else "ran out of time"
+            if event.get("reason") == "gone":
+                how = "is gone"
+            return f"a bomb EXPLODED on {name} ({how})"
         if kind == "infected":
             return f"{name} is INFECTED (by {event.get('by')}) - black screen in {int(VIRUS_DURATION)}s"
         if kind == "cured":
@@ -453,18 +490,16 @@ class Game:
                 return {"ok": False, "error": "GAME_OVER"}
             if target["status"] == "dead":
                 return {"ok": False, "error": "TARGET_IS_DEAD"}
+            if action == "VIRUS" and target.get("immune"):
+                return {"ok": False, "error": "TARGET_IS_IMMUNE"}
             if action == "VIRUS" and target["virus_since"] is not None:
                 return {"ok": False, "error": "ALREADY_INFECTED"}
-            if any(a["target"] == target_pid for a in self.attacks.values()):
-                return {"ok": False, "error": "TARGET_IS_BUSY_DEFENDING"}
             sender = self.find_by_ip(attacker_ip, exclude=target_pid)
             if self.mode == "versus":
                 if not sender:
                     return {"ok": False, "error": "ATTACKER_NOT_IN_THE_GAME"}
                 if sender["status"] == "dead":
                     return {"ok": False, "error": "DEAD_PLAYERS_CANNOT_ATTACK"}
-                if any(a["attacker"] == sender["pid"] and a["way"] == "duel" for a in self.attacks.values()):
-                    return {"ok": False, "error": "YOU_ARE_ALREADY_IN_A_DUEL"}
                 cost = battle_games.price(action)
                 if sender["points"] < cost:
                     return {"ok": False, "error": "NOT_ENOUGH_POINTS", "points": sender["points"], "price": cost}
@@ -496,28 +531,112 @@ class Game:
             if result in ("defended", "duel_won"):
                 self.emit("defended", pid=target, by=attack["by"], action=action, way=way, points=cost)
                 if result == "duel_won" and sender:
-                    self.hit(sender, action, by=self.name_of(target), attack_id=attack_id)
+                    self.hit(sender, action, by=self.name_of(target), attack_id=attack_id, pot=cost)
             elif result in ("hit", "duel_lost"):
                 if result == "duel_lost" and sender:
                     self.emit("duel_won", pid=sender, target=target, action=action,
                               points=battle_games.refund_for_duel_win(action) if cost else 0)
-                self.hit(target, action, by=attack["by"], attack_id=attack_id, on_own_pi=True)
+                self.hit(target, action, by=attack["by"], attack_id=attack_id, on_own_pi=True, pot=cost)
             elif result == "cancel" and sender and cost:
                 self.emit("refund", pid=sender, action=action, points=cost)
             return {"ok": True, "counted": True}
 
-    def hit(self, pid, action, by, attack_id, on_own_pi=False):
+    def hit(self, pid, action, by, attack_id, on_own_pi=False, pot=0):
         """The attack lands on pid. The virus is kept here; other attacks run on the Pi:
         the defender's agent applies it itself (on_own_pi), the attacker's agent hears it in its heartbeat."""
         player = self.players.get(pid)
         if not player or player["status"] == "dead":
             return
         self.emit("hit", pid=pid, by=by, action=action)
-        if action == "VIRUS":
-            if player["virus_since"] is None:
+        if action == "BOMB":
+            # the bomb lives here, in the ledger; the holder's Pi hears about it in its heartbeat
+            self.emit("bomb", pid=pid, id=attack_id, by=by, seed=random.randrange(1, 1 << 30), pot=pot,
+                      deadline=round(self.game_time + battle_games.BOMB_SECONDS, 1))
+        elif action == "VIRUS":
+            if player["virus_since"] is None and not player.get("immune"):
                 self.emit("infected", pid=pid, by=by)
         elif not on_own_pi:
             self.hits.setdefault(pid, []).append({"id": attack_id, "action": action, "by": by})
+
+    def bomb_neighbour(self, pid, side):
+        """The first player on that side of pid who is in the game, alive and online. None if nobody.
+        Seat order is clockwise: each next seat is to the RIGHT, and it is a circle, so the
+        last one seated sits to the LEFT of the first."""
+        if pid not in self.seating:
+            return None
+        ring, step = self.seating, (-1 if side == "LEFT" else 1)
+        index = ring.index(pid)
+        for distance in range(1, len(ring)):
+            other = ring[(index + step * distance) % len(ring)]
+            player = self.players.get(other)
+            if player and not player["retired"] and player["status"] != "dead" and self.is_online(other):
+                return other
+        return None
+
+    def explode(self, bomb, reason):
+        holder = self.players.get(bomb["holder"])
+        self.emit("bomb_exploded", pid=bomb["holder"], id=bomb["id"], reason=reason)
+        if holder and holder["status"] != "dead" and reason != "gone":
+            self.emit("death", pid=holder["pid"], name=holder["name"], cause="bomb")
+
+    def bomb_action(self, pid, bomb_id, do, value):
+        """The holder cuts a wire (value = 0-3) or passes the bomb (value = LEFT / RIGHT)."""
+        with self.lock:
+            bomb = self.bombs.get(bomb_id)
+            if self.over:
+                return {"ok": False, "error": "GAME_OVER"}
+            if not bomb or bomb["holder"] != pid:
+                return {"ok": False, "error": "NOT_YOUR_BOMB"}
+            if self.game_time >= bomb["deadline"]:
+                self.explode(bomb, "time")
+                return {"ok": True, "result": "exploded"}
+            if do == "cut" and self.players[pid].get("immune"):
+                return {"ok": False, "error": "CANNOT_DEFUSE"}         # the price of the vaccin
+            if do == "cut":
+                if str(value) == str(battle_games.bomb_defuse_wire(bomb["seed"])):
+                    share = battle_games.bomb_pot_share(bomb["pot"])
+                    self.emit("bomb_defused", pid=pid, id=bomb_id, points=share)
+                    return {"ok": True, "result": "defused", "points": share}
+                self.explode(bomb, "wire")
+                return {"ok": True, "result": "exploded"}
+            if do == "pass" and value in ("LEFT", "RIGHT"):
+                to = self.bomb_neighbour(pid, value)
+                if to is None:
+                    return {"ok": False, "error": "NOBODY_THERE"}
+                cost = battle_games.bomb_pass_price(bomb["passes"])
+                if self.players[pid]["points"] < cost:
+                    return {"ok": False, "error": "NOT_ENOUGH_POINTS", "points": self.players[pid]["points"],
+                            "price": cost}
+                self.emit("bomb_pass", pid=pid, id=bomb_id, to=to, side=value, points=-cost)
+                return {"ok": True, "result": "passed", "to": self.name_of(to)}
+            return {"ok": False, "error": "UNKNOWN_BOMB_ACTION"}
+
+    def vaccinate(self, pid):
+        """The secret vaccin: at least VACCIN_PRICE points, and it takes all of them."""
+        with self.lock:
+            player = self.active().get(pid)
+            if not player:
+                return {"ok": False, "error": "NOT_IN_THE_GAME"}
+            if self.over:
+                return {"ok": False, "error": "GAME_OVER"}
+            if player["status"] == "dead":
+                return {"ok": False, "error": "DEAD"}
+            if player.get("immune"):
+                return {"ok": False, "error": "ALREADY_VACCINATED"}
+            if player["points"] < battle_games.VACCIN_PRICE:
+                return {"ok": False, "error": "NOT_ENOUGH_POINTS", "points": player["points"],
+                        "price": battle_games.VACCIN_PRICE}
+            paid, cured = player["points"], player["virus_since"] is not None
+            self.emit("vaccinated", pid=pid, points=-paid, cured=cured)
+            return {"ok": True, "paid": paid, "cured": cured}
+
+    def tick_bombs(self):
+        for bomb in list(self.bombs.values()):
+            holder = self.players.get(bomb["holder"])
+            if not holder or holder["retired"] or holder["status"] == "dead":
+                self.explode(bomb, "gone")          # the holder died of something else: the bomb is gone
+            elif self.game_time >= bomb["deadline"]:
+                self.explode(bomb, "time")
 
     def hit_done(self, pid, attack_id):
         with self.lock:
@@ -569,10 +688,19 @@ class Game:
             "status": player["status"],
             "deaths": player["deaths"],
             "died_at": player["died_at"],
-            "virus": round(self.virus_level(player), 3),
-            "virus_seed": player["virus_since"],
+            "virus": 1.0 if player.get("blackout") else round(self.virus_level(player), 3),
+            "virus_seed": player["virus_since"] if player["virus_since"] is not None or not player.get("blackout")
+                          else f"bomb-{player['pid']}",
             "points": player["points"],
+            "immune": bool(player.get("immune")),
             "hits": list(self.hits.get(player["pid"], [])),
+            "bombs": [] if self.over else [
+                {"id": bomb["id"], "seed": bomb["seed"], "left": round(max(0.0, bomb["deadline"] - self.game_time), 1),
+                 "pass_price": battle_games.bomb_pass_price(bomb["passes"]),
+                 "left_name": self.name_of(self.bomb_neighbour(player["pid"], "LEFT")) if self.bomb_neighbour(player["pid"], "LEFT") else "",
+                 "right_name": self.name_of(self.bomb_neighbour(player["pid"], "RIGHT")) if self.bomb_neighbour(player["pid"], "RIGHT") else "",
+                 "can_cut": not player.get("immune")}
+                for bomb in self.bombs.values() if bomb["holder"] == player["pid"]],
         }
 
     def virus_level(self, player):
@@ -609,13 +737,9 @@ class Game:
                 return
             self.game_time += dt
 
-            # Death timers
-            for pid, player in list(self.active().items()):
-                if player["status"] == "down" and player["down_since"] is not None:
-                    if self.game_time - player["down_since"] >= DEATH_AFTER:
-                        self.emit("death", pid=pid, name=player["name"])
-
+            # Being down never kills: only the virus and the bomb do.
             self.tick_virus()
+            self.tick_bombs()
 
             if self.mode == "versus":
                 self.income_clock += dt
@@ -623,8 +747,9 @@ class Game:
                     self.income_clock -= battle_games.POINTS_EVERY
                     earners = [pid for pid, p in self.active().items()
                                if p["status"] != "dead" and self.is_online(pid)]
-                    if earners:
-                        self.emit("income", quiet=True, pids=earners, amount=battle_games.POINTS_INCOME)
+                    round_number = self.income_round + 1       # counts up even if nobody earns this time
+                    self.emit("income", quiet=True, pids=earners, round=round_number,
+                              amount=battle_games.income(round_number))
 
             if self.mode == "coop":
                 self.tick_coop(dt)
@@ -640,7 +765,7 @@ class Game:
                 self.emit("virus_spread", pid=pid)
                 for neighbour in set(self.neighbours(pid)) - {None, pid}:
                     other = self.players[neighbour]
-                    if other["status"] != "dead" and other["virus_since"] is None:
+                    if other["status"] != "dead" and other["virus_since"] is None and not other.get("immune"):
                         self.emit("infected", pid=neighbour, by=f"virus from {player['name']}")
             if age >= VIRUS_DURATION:
                 self.emit("death", pid=pid, name=player["name"], cause="virus")
@@ -765,6 +890,11 @@ class TcpHandler(socketserver.StreamRequestHandler):
             elif kind == "RESULT":
                 self.reply(GAME.attack_result(pid, str(request.get("id", ""))[:32],
                                               str(request.get("result", ""))[:16]))
+            elif kind == "BOMB":
+                self.reply(GAME.bomb_action(pid, str(request.get("id", ""))[:32], str(request.get("do", ""))[:8],
+                                            str(request.get("value", "")).upper()[:8]))
+            elif kind == "VACCINE":
+                self.reply(GAME.vaccinate(pid))
             elif kind == "HIT_DONE":
                 self.reply(GAME.hit_done(pid, str(request.get("id", ""))[:32]))
             elif kind == "EVENT":
@@ -844,12 +974,16 @@ def print_status(game):
             seat = str(game.seating.index(pid) + 1) if pid in game.seating else "-"
             state = player["status"].upper()
             if player["status"] == "down":
-                left = DEATH_AFTER - (game.game_time - player["down_since"])
-                state = f"DOWN {max(0, int(left))}s"
+                state = f"DOWN {max(0, int(game.game_time - player['down_since']))}s"
             elif player["status"] == "dead":
                 state = f"DEAD {clock(player['died_at'])}"
             if player["virus_since"] is not None and player["status"] != "dead":
                 state += f" VIRUS {int(game.virus_level(player) * 100)}%"
+            if player.get("immune"):
+                state += " IMMUNE"
+            bombs = sum(1 for bomb in game.bombs.values() if bomb["holder"] == pid)
+            if bombs:
+                state += f" BOMB x{bombs}"
             if not game.is_online(pid):
                 state += " (off)"
             left, right = game.neighbours(pid)
@@ -871,9 +1005,10 @@ def print_setup():
 def print_help():
     print("Commands:")
     print("  status                         Players, mode, plant / winner")
-    print("  new game coop|versus           Clear all players and start a game in that mode")
+    print("  new game [coop|versus]         Clear all players and start a game (versus if no mode given)")
     print("  mode                           Show the current mode")
-    print("  seat Name1, Name2, Name3       Set seating order (a ring, comma separated)")
+    print("  seat Name1, Name2, Name3       Set seating order (a ring, comma separated): going round")
+    print("                                 the table, each next name sits to the RIGHT of the one before")
     print("  rename Old Name -> New Name    Fix a typo in a name")
     print("  revive Name                    Bring a down or dead player back")
     print("  log [n]                        Show the last n ledger lines (default 15)")
@@ -948,7 +1083,7 @@ def console(game):
                 else:
                     game.emit("revive", pid=player["pid"], by="referee")   # also cures the virus
         elif verb == "new" and rest.lower().startswith("game"):
-            mode = rest[4:].strip().lower()
+            mode = rest[4:].strip().lower() or DEFAULT_MODE     # plain "new game" = versus
             if mode not in MODES:
                 print(f"Usage: new game <mode>   modes: {', '.join(MODES)}")
                 continue

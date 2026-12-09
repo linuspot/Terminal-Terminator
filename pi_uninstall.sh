@@ -33,6 +33,7 @@ pkill -f "python3 battle_client.py" 2>/dev/null || true
 systemctl start lightdm 2>/dev/null || true               # in case the screen was still off
 
 rm -f "$HOME_DIR/.config/autostart/terminal-terminator.desktop"
+rm -f "$HOME_DIR/Desktop/Cheat_sheet.txt" "$HOME_DIR/Desktop/SCRAMBLED_KEYBOARD.txt"
 if [ -f "$GAME_DIR/battle_agent.py" ] || [ -f "$GAME_DIR/battle_update.py" ]; then
     rm -rf "$GAME_DIR"
 fi

@@ -7,7 +7,8 @@ pi_install.sh). By hand, on a Pi running battle_agent.py (no sudo needed):
     python3 battle_client.py
 On a new or reflashed Pi it first asks for your player name.
 
-Attacks cost points (you get +1 every 30 seconds while you're alive).
+Attacks cost points (every 30 seconds while you're alive you get points:
+1 the first time, then 2, then 3 ...).
 Then a coin flip: either the target first gets a task (they win it: the
 attack is stopped and they earn your points), or you duel them (the loser
 gets the attack; win and you get half your points back). Type 'help'.
@@ -20,6 +21,7 @@ import os
 import socket
 import subprocess
 import sys
+import threading
 import time
 
 import battle_games   # shared rules: which task, how hard
@@ -42,9 +44,10 @@ ATTACK_WORDS = {
     "keyboard": "KEYBOARD_OFF",
     "cursor": "CURSOR",
     "layout": "SCRAMBLE",
+    "bomb": "BOMB",
     "virus": "VIRUS",
 }
-RECOVER_WORDS = {word: action for word, action in ATTACK_WORDS.items() if word != "virus"}
+RECOVER_WORDS = {word: action for word, action in ATTACK_WORDS.items() if word not in ("virus", "bomb")}
 
 
 def load_player_name():
@@ -215,7 +218,8 @@ def attack(kind, words):
         return
     action = ATTACK_WORDS[kind]
     name, word = target["name"], kind.upper()
-    response = send_action(target, action, what=game or "")
+    port = free_duel_port()
+    response = send_action(target, action, what=game or "", port=port)
     if not response.get("ok"):
         if response.get("error") == "NOT_ENOUGH_POINTS":
             print(f"Not enough points: {word} costs {response.get('price')}, you have {response.get('points')}.")
@@ -230,23 +234,48 @@ def attack(kind, words):
         print(f"{name} first has to win a task. If they win, {word} is stopped and they get your {paid} points.")
         print(f"If they lose, {word} hits them.")
         return
-    duel(target, kind, response, paid)
-
-
-def duel(target, kind, response, paid):
-    """The coin said DUEL: this Pi runs the game, the target's Pi joins. The loser gets the attack."""
-    game, name, word = response.get("game"), target["name"], kind.upper()
+    game = response.get("game")
     if game not in battle_games.DUELS:
         print("The duel could not start.")
         return
     print(f"DUEL! {battle_games.DUELS[game].NAME} against {name}. The loser gets {word}!")
+    print("(The duel opens in its own window. You can keep typing here.)")
+    DUEL_PORTS_IN_USE.add(port)
+    threading.Thread(target=duel, args=(target, kind, response, paid, port), daemon=True).start()
+
+
+DUEL_PORTS_IN_USE = set()     # ports of the duels this client is hosting right now
+
+
+def free_duel_port():
+    """A duel port nobody on this Pi is using, so several duels can run at once."""
+    for port in range(battle_games.DUEL_PORT, battle_games.DUEL_PORT + battle_games.DUEL_PORTS):
+        if port in DUEL_PORTS_IN_USE:
+            continue
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            try:
+                probe.bind(("0.0.0.0", port))
+                return port
+            except OSError:
+                continue
+    return battle_games.DUEL_PORT
+
+
+def duel(target, kind, response, paid, port):
+    """The coin said DUEL: this Pi runs the game (in the background), the target's Pi joins.
+    The loser gets the attack. The result is printed when the duel is over."""
+    game, name, word = response.get("game"), target["name"], kind.upper()
     try:
         result = subprocess.run([sys.executable, GAMES_SCRIPT, "duel", game, "host", target["ip"],
-                                 str(response.get("tier", 1)), str(response.get("seed", 1)), word, name],
+                                 str(response.get("tier", 1)), str(response.get("seed", 1)), word, name,
+                                 "--port", str(port)],
                                 capture_output=True, text=True, timeout=300)
     except (OSError, subprocess.TimeoutExpired) as exc:
-        print(f"The duel window did not work: {exc}")
+        print(f"\nThe duel window did not work: {exc}")
         return
+    finally:
+        DUEL_PORTS_IN_USE.discard(port)
+    print(f"\n[DUEL against {name}] ", end="")
     outcome = result.stdout.strip().splitlines()[-1] if result.stdout.strip() else ""
     if outcome == "WIN":
         back = f" You get {(paid + 1) // 2} points back." if paid else ""
@@ -261,6 +290,31 @@ def duel(target, kind, response, paid):
         print("The duel window needs pygame:  sudo apt install python3-pygame")
     else:
         print("The duel window crashed:", (result.stderr or "").strip()[-300:])
+    print("> ", end="", flush=True)             # the prompt again: you may have been typing
+
+
+def vaccin_shop():
+    """The secret vaccin window (the command is hidden in the layout attack's cheat sheet)."""
+    points = my_points()
+    try:
+        result = subprocess.run([sys.executable, GAMES_SCRIPT, "vaccin", str(points or 0)],
+                                capture_output=True, text=True, timeout=600)
+    except (OSError, subprocess.TimeoutExpired):
+        return
+    outcome = result.stdout.strip().splitlines()[-1] if result.stdout.strip() else ""
+    if outcome == "NO_PYGAME":
+        print("The window needs pygame:  sudo apt install python3-pygame")
+    if outcome != "BUY":
+        return
+    reply = send_action(MY_PI, "VACCIN")
+    if reply.get("ok"):
+        print(f"VACCINATED. -{reply.get('paid')} points." + (" The virus is gone." if reply.get("cured") else ""))
+    elif reply.get("error") == "NOT_ENOUGH_POINTS":
+        print(f"Not enough points ({reply.get('points')}).")
+    elif reply.get("error") == "ALREADY_VACCINATED":
+        print("You already have it.")
+    else:
+        show(reply)
 
 
 # =========================
@@ -282,17 +336,18 @@ def print_help():
     print("  status [Player Name]            Check a player's status")
     print("  ping [Player Name]              Ping a player")
     cost = lambda word: battle_games.price(ATTACK_WORDS[word])
-    print(f"  attack screen [Player Name]    Turn off their screen for 10 seconds          {cost('screen')} points")
-    print(f"  attack flip [Player Name]      Turn their screen upside down for 20 seconds  {cost('flip')} points")
-    print(f"  attack rotate [Player Name]    Keep turning their screen for 20 seconds      {cost('rotate')} points")
-    print(f"  attack keyboard [Player Name]  Switch off their keyboard for 15 seconds      {cost('keyboard')} points")
-    print(f"  attack cursor [Player Name]    Make their mouse drift for 2 minutes          {cost('cursor')} points")
-    print(f"  attack layout [Player Name]    Scramble their keys and arrows for 30 seconds {cost('layout')} points")
+    print(f"  attack screen [Player Name]    Turn off their screen                         {cost('screen')} points")
+    print(f"  attack flip [Player Name]      Turn their screen upside down                 {cost('flip')} points")
+    print(f"  attack rotate [Player Name]    Keep turning their screen                     {cost('rotate')} points")
+    print(f"  attack keyboard [Player Name]  Switch off their keyboard                     {cost('keyboard')} points")
+    print(f"  attack cursor [Player Name]    Make their mouse drift                        {cost('cursor')} points")
+    print(f"  attack layout [Player Name]    Scramble their keys and arrows                {cost('layout')} points")
+    print(f"  attack bomb [Player Name]      Give them a bomb                              {cost('bomb')} points")
     print(f"  attack virus [Player Name]     Their screen slowly turns black, then dead    {cost('virus')} points")
     print("                                  Coin flip: they get a task first (win = stopped, they get your points)")
     print("                                  or you duel (the loser gets the attack; you win = half your points back)")
     print(f"  (testing: a duel name at the end picks the duel if it comes to one: {', '.join(battle_games.DUELS)})")
-    print(f"  You get +{battle_games.POINTS_INCOME} point every {battle_games.POINTS_EVERY} seconds while you're alive.")
+    print(f"  Every {battle_games.POINTS_EVERY} seconds while you're alive you get points: 1, then 2, then 3 ... (one more each time).")
     print("  recover screen|flip|rotate|keyboard|layout [Player Name]")
     print("                                  Undo that attack on a teammate early (coop)")
     print("  points                          How many points you have")
@@ -344,6 +399,8 @@ def main():
                 if target:
                     print(f"Recovering {target['name']} from {parts[1].upper()}...")
                     show(send_action(target, "RECOVER", what=RECOVER_WORDS[parts[1].lower()]))
+        elif verb == battle_games.VACCIN_COMMAND:
+            vaccin_shop()                       # secret: not in the help
         elif verb == "points":
             points = my_points()
             print(f"You have {points} points." if points is not None else "Points unknown: is the referee running?")

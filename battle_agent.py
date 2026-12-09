@@ -32,13 +32,16 @@ Dead players cannot attack.
 
 Attacks (each undoes itself after EFFECT_SECONDS; in coop a teammate can
 undo it early with RECOVER):
-  SCREEN_OFF   - screen off (stops the desktop)
+  SCREEN_OFF   - the screen blinks off: 2 s off, 2 s on, 3 s off (the desktop keeps running)
   FLIP         - screen upside down
   ROTATE       - screen turns 90 degrees every few seconds
   KEYBOARD_OFF - keyboard does nothing, the mouse still works
   CURSOR       - the mouse pointer keeps drifting (2 minutes; doesn't count as down)
   SCRAMBLE     - letter and number keys are swapped around, and the arrow keys among
-                 themselves; a cheat sheet (SCRAMBLED_KEYBOARD.txt) appears on the desktop
+                 themselves; a cheat sheet (Cheat_sheet.txt) appears on the desktop
+  BOMB         - a bomb window with a timer: cut the right wire, or pass it to a seat
+                 neighbour (costs points); when the time runs out or the wrong wire is
+                 cut, whoever holds it dies. Several bombs can be on one screen.
   VIRUS        - the referee infects this player; the overlay (battle_games.py)
                  turns more and more of the screen black until it is fully black (= dead)
 
@@ -49,7 +52,7 @@ Points (versus, kept by the referee): an attack costs points. Then a coin flip:
     attack. Defender wins: they earn the price. Attacker wins: half the price back.
 
 Try the screen and keyboard effects on their own (restored after 8 seconds):
-    sudo python3 battle_agent.py test flip|rotate|keyboard|layout|cursor [seconds]
+    sudo python3 battle_agent.py test screen|flip|rotate|keyboard|layout|cursor [seconds]
 
 Environment variables:
   BATTLE_DEBUG=1          allow everything, also without a referee, and
@@ -90,13 +93,13 @@ TOKEN = "POEP"
 SOCKET_TIMEOUT = 5          # seconds a client may stay silent before we drop it
 HEARTBEAT_EVERY = 1.5       # seconds between heartbeats to the referee
 REFEREE_LOST_AFTER = 6.0    # seconds without an answer before we say the referee is gone
-SCREEN_OFF_SECONDS = 10     # how long each attack lasts (seconds)
-EFFECT_SECONDS = {
-    "SCREEN_OFF": SCREEN_OFF_SECONDS,
+SCREEN_BLINKS = [(False, 2.0), (True, 2.0), (False, 3.0)]   # screen attack: (on?, seconds), then back on
+EFFECT_SECONDS = {             # how long each attack lasts (seconds)
+    "SCREEN_OFF": sum(seconds for _, seconds in SCREEN_BLINKS),
     "FLIP": 20,
-    "ROTATE": 20,
-    "KEYBOARD_OFF": 15,
-    "SCRAMBLE": 30,
+    "ROTATE": 10,
+    "KEYBOARD_OFF": 10,
+    "SCRAMBLE": 60,
     "CURSOR": 120,
 }
 DEBUG = os.environ.get("BATTLE_DEBUG") == "1"
@@ -104,7 +107,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_FILE = os.path.join(HERE, "battle_config.json")
 GAMES_SCRIPT = os.path.join(HERE, "battle_games.py")
 GAMES_LOG = os.path.join(HERE, "battle_games.log")       # errors of task windows and the overlay
-ATTACKS = set(EFFECT_SECONDS) | {"VIRUS"}
+ATTACKS = set(EFFECT_SECONDS) | {"VIRUS", "BOMB"}
 NAME_CHARACTERS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_- "
 NAME_ERRORS = {
     "NAME_EMPTY": "Player name cannot be empty.",
@@ -320,6 +323,8 @@ class RefereeLink:
         VIRUS_SCREEN.update(ack.get("virus_seed"), float(ack.get("virus") or 0))
         if "points" in ack:
             self.points = ack.get("points")
+        if "bombs" in ack:
+            BOMB_WINDOWS.update(ack.get("bombs") or [])
         for hit in ack.get("hits") or []:
             # we attacked someone and lost the duel: our own attack hits us
             if isinstance(hit, dict) and hit.get("id") not in self.hits_applied:
@@ -567,7 +572,13 @@ class ScreenTurner:
         self.original = None      # {output: transform} before the first attack
         self.lock = threading.Lock()
         self.wake = threading.Event()
+        self.again = False        # set after the screen was switched back on: apply the turn again
         threading.Thread(target=self._loop, daemon=True).start()
+
+    def reapply(self):
+        with self.lock:
+            self.again = True
+        self.wake.set()
 
     def start(self, kind):
         with self.lock:
@@ -607,6 +618,9 @@ class ScreenTurner:
             self.wake.clear()
             with self.lock:
                 active = set(self.active)
+                again, self.again = self.again, False
+            if again and shown:
+                shown = None                            # force the turn to be applied again
             if "rotate" in active:
                 if time.time() >= next_step:
                     step = (step + 1) % 4 or 1          # never "normal" while rotating
@@ -621,6 +635,56 @@ class ScreenTurner:
             if wanted != shown:
                 self._apply(wanted)
                 shown = wanted
+
+
+class ScreenBlinker:
+    """The screen attack: every screen goes off and on in the SCREEN_BLINKS pattern
+    (wlr-randr). The desktop keeps running underneath. Hit again: the pattern restarts."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.round = 0            # bumped by every start/stop: an older pattern thread then quits
+        self.outputs = []         # screens this attack switched off
+
+    def start(self):
+        with self.lock:
+            if not self.outputs:
+                outputs, error = list_outputs()
+                if outputs is None:
+                    return {"ok": False, "error": f"SCREEN_OFF_FAILED: {error}"}
+                self.outputs = list(outputs)
+            self.round += 1
+            my_round = self.round
+        threading.Thread(target=self._run, args=(my_round,), daemon=True).start()
+        return {"ok": True}
+
+    def _switch(self, on):
+        for output in self.outputs:
+            run_desktop(["wlr-randr", "--output", output, "--on" if on else "--off"])
+        if on:
+            SCREEN_TURNER.reapply()
+
+    def _run(self, my_round):
+        for on, seconds in SCREEN_BLINKS:
+            with self.lock:
+                if self.round != my_round:
+                    return
+                self._switch(on)
+            time.sleep(seconds)
+        self.stop(my_round)
+
+    def stop(self, my_round=None):
+        """Screens back on. With my_round: only if no newer hit restarted the pattern."""
+        with self.lock:
+            if my_round is not None and self.round != my_round:
+                return
+            self.round += 1
+            if self.outputs:
+                self._switch(True)
+            self.outputs = []
+
+    def stop_all(self):
+        self.stop()
 
 
 # =========================
@@ -644,7 +708,7 @@ ARROW_NAMES = {103: "UP", 105: "LEFT", 106: "RIGHT", 108: "DOWN"}
 KEY_NAMES = {**dict(zip(LETTER_KEYS, "abcdefghijklmnopqrstuvwxyz")), **dict(zip(DIGIT_KEYS, "1234567890"))}
 KEY_CODES = {name: code for code, name in KEY_NAMES.items()}
 KEYBOARD_ROWS = ["1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm"]
-CHEAT_SHEET_NAME = "SCRAMBLED_KEYBOARD.txt"
+CHEAT_SHEET_NAME = "Cheat_sheet.txt"
 
 
 def scrambled_layout():
@@ -683,7 +747,11 @@ def overlay_text(mapping):
     lines += ["TO TYPE ...  PRESS ...", ""]
     wanted = list("abcdefghijklmnopqrstuvwxyz1234567890")
     per_column = (len(wanted) + 3) // 4
+    # the vaccin hides somewhere in the middle (the same place for the same layout)
+    secret_row = random.Random(str(sorted(mapping.items()))).randrange(2, per_column - 1)
     for row in range(per_column):
+        if row == secret_row:
+            lines.append(f"VACCIN -> {battle_games.VACCIN_COMMAND}")
         cells = [f"{name.upper()} -> {pressed[name].upper()}"
                  for name in wanted[row::per_column]]
         lines.append("    ".join(cell.ljust(8) for cell in cells).rstrip())
@@ -1041,6 +1109,7 @@ def active_effects():
 
 
 SCREEN_TURNER = ScreenTurner()
+SCREEN_BLINKER = ScreenBlinker()
 KEYBOARD = Keyboard()
 CURSOR_DRIFT = CursorDrift()
 
@@ -1048,7 +1117,7 @@ CURSOR_DRIFT = CursorDrift()
 def start_effect(effect):
     """Start one effect on this Pi. Each effect has exactly one fixed way to start."""
     if effect == "SCREEN_OFF":
-        return run_command(["systemctl", "stop", "lightdm"])
+        return SCREEN_BLINKER.start()
     if effect == "FLIP":
         return SCREEN_TURNER.start("flip")
     if effect == "ROTATE":
@@ -1065,7 +1134,7 @@ def start_effect(effect):
 def undo(effect):
     """Undo one effect on this Pi. Each effect has exactly one fixed undo."""
     if effect == "SCREEN_OFF":
-        run_command(["systemctl", "start", "lightdm"])
+        SCREEN_BLINKER.stop()
     elif effect == "FLIP":
         SCREEN_TURNER.stop("flip")
     elif effect == "ROTATE":
@@ -1081,11 +1150,13 @@ def undo(effect):
 def restore_all():
     """Undo every active effect (new game, agent stopping)."""
     VIRUS_SCREEN.stop()
+    BOMB_WINDOWS.stop_all()
     with EFFECTS_LOCK:
         active = list(EFFECTS)
         EFFECTS.clear()
     for effect in active:
         undo(effect)
+    SCREEN_BLINKER.stop_all()
     SCREEN_TURNER.stop_all()
     KEYBOARD.stop_all()
     CURSOR_DRIFT.stop_all()
@@ -1184,8 +1255,7 @@ VIRUS_SCREEN = VirusScreen()
 # =========================
 SAVE_TASK_SECONDS = 30        # time to win the task that stops an attack (after its 5 s intro)
 EFFECT_LABEL = {"SCREEN_OFF": "SCREEN", "FLIP": "FLIP", "ROTATE": "ROTATE", "KEYBOARD_OFF": "KEYBOARD",
-                "SCRAMBLE": "LAYOUT", "CURSOR": "CURSOR", "VIRUS": "VIRUS"}
-DEFENDING = threading.Lock()  # held while a task or duel window is open: one attack at a time
+                "SCRAMBLE": "LAYOUT", "CURSOR": "CURSOR", "BOMB": "BOMB", "VIRUS": "VIRUS"}
 
 
 def clean_name(name):
@@ -1193,14 +1263,14 @@ def clean_name(name):
 
 
 def land(effect, by, by_ip):
-    """The attack hits this Pi (task lost or duel lost). The virus is kept by the referee."""
-    if effect == "VIRUS":
-        print(f"[HIT] the VIRUS from {by} got you")
+    """The attack hits this Pi (task lost or duel lost). The virus and bombs are kept by the referee."""
+    if effect in ("VIRUS", "BOMB"):
+        print(f"[HIT] the {effect} from {by} got you")
         return
     seconds = EFFECT_SECONDS[effect]
     with EFFECTS_LOCK:
         already = effect in EFFECTS
-    result = {"ok": True} if already else start_effect(effect)
+    result = {"ok": True} if already and effect != "SCREEN_OFF" else start_effect(effect)
     if result.get("ok"):
         with EFFECTS_LOCK:
             EFFECTS[effect] = time.time() + seconds      # hit again while it runs: the time restarts
@@ -1254,16 +1324,27 @@ def defend_with_task(effect, attack_id, by, by_ip):
         else:
             land(effect, by, by_ip)
             tell_result(attack_id, "hit")
-    finally:
-        DEFENDING.release()
+    except Exception as exc:                            # several attacks can run at once: log, don't stop
+        print(f"[DEFEND] error: {exc}")
 
 
-def defend_with_duel(effect, attack_id, by, by_ip, game, tier, seed):
+def duel_port(value):
+    """The duel port the attacker's client asked for, if it is one of ours; else the default."""
+    try:
+        port = int(value)
+    except (TypeError, ValueError):
+        return battle_games.DUEL_PORT
+    ok = battle_games.DUEL_PORT <= port < battle_games.DUEL_PORT + battle_games.DUEL_PORTS
+    return port if ok else battle_games.DUEL_PORT
+
+
+def defend_with_duel(effect, attack_id, by, by_ip, game, tier, seed, port=None):
     """A duel against the attacker: their Pi runs the game, this window joins it.
     The loser gets the attack."""
     try:
         command = as_desktop_user([sys.executable, GAMES_SCRIPT, "duel", game, "guest", by_ip,
-                                   str(tier), str(seed), EFFECT_LABEL[effect], by])
+                                   str(tier), str(seed), EFFECT_LABEL[effect], by,
+                                   "--port", str(port or battle_games.DUEL_PORT)])
         outcome = None
         if command is None:
             print("[DUEL] no desktop session to open the duel in")
@@ -1283,8 +1364,8 @@ def defend_with_duel(effect, attack_id, by, by_ip, game, tier, seed):
             tell_result(attack_id, "draw")              # nobody is hit
         else:
             tell_result(attack_id, "cancel")            # the duel never happened: points back
-    finally:
-        DEFENDING.release()
+    except Exception as exc:
+        print(f"[DUEL] error: {exc}")
 
 
 def apply_duel_loss(hit):
@@ -1295,6 +1376,119 @@ def apply_duel_loss(hit):
         land(effect, clean_name(hit.get("by", "?")), "")
     if REFEREE.address and PLAYER_ID:
         tcp_request(REFEREE.address, {"type": "HIT_DONE", "pid": PLAYER_ID, "id": hit.get("id")})
+
+
+class BombWindows:
+    """One window per bomb this player holds (the referee lists them in every heartbeat).
+    Closing a window doesn't help: it opens again until the bomb is cut, passed or explodes."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.held = {}        # bomb id -> {"seed", "ends" (time.time()), "pass_price"}
+        self.finished = {}    # bomb id -> pass price when we passed it (a stale heartbeat must not reopen it;
+                              #            when it comes back the price is higher)
+        self.processes = {}   # bomb id -> its window
+
+    def update(self, bombs):
+        now = time.time()
+        with self.lock:
+            current = {}
+            for bomb in bombs:
+                if not isinstance(bomb, dict) or not bomb.get("id"):
+                    continue
+                if bomb.get("pass_price", 0) <= self.finished.get(bomb["id"], -1):
+                    continue
+                current[bomb["id"]] = bomb
+            for bomb_id in [b for b in self.held if b not in current]:
+                del self.held[bomb_id]                  # passed, defused or exploded: close its window
+                self._kill(bomb_id)
+            for bomb_id, bomb in current.items():
+                new = bomb_id not in self.held
+                self.held[bomb_id] = {"seed": bomb.get("seed"), "ends": now + float(bomb.get("left") or 0),
+                                      "pass_price": int(bomb.get("pass_price") or 0),
+                                      "names": (clean_name(bomb.get("left_name") or "-"),
+                                                clean_name(bomb.get("right_name") or "-")),
+                                      "can_cut": bomb.get("can_cut", True) is not False}
+                if new:
+                    self.finished.pop(bomb_id, None)
+                    print(f"[BOMB] you have a bomb ({int(float(bomb.get('left') or 0))}s left)")
+                    threading.Thread(target=self._run, args=(bomb_id,), daemon=True).start()
+
+    def _kill(self, bomb_id):
+        process = self.processes.pop(bomb_id, None)
+        if process and process.poll() is None:
+            process.kill()
+
+    def stop_all(self):
+        with self.lock:
+            self.held.clear()
+            for bomb_id in list(self.processes):
+                self._kill(bomb_id)
+
+    def _tell(self, bomb_id, do, value):
+        if not (REFEREE.address and PLAYER_ID):
+            return None
+        return tcp_request(REFEREE.address, {"type": "BOMB", "pid": PLAYER_ID, "id": bomb_id,
+                                             "do": do, "value": value})
+
+    def _finish(self, bomb_id, price):
+        with self.lock:
+            self.finished[bomb_id] = price
+            self.held.pop(bomb_id, None)
+
+    def _run(self, bomb_id):
+        message = ""
+        while True:
+            with self.lock:
+                info = self.held.get(bomb_id)
+                if info is None:
+                    return
+                left, seed, price = info["ends"] - time.time(), info["seed"], info["pass_price"]
+                names = info.get("names", ("-", "-"))
+                cut = "cut" if info.get("can_cut", True) else "nocut"
+            if left <= 0:
+                time.sleep(0.5)                         # the referee lets it explode
+                continue
+            command = as_desktop_user([sys.executable, GAMES_SCRIPT, "bomb", str(seed), f"{left:.1f}", str(price),
+                                       names[0], names[1], cut] + message.split())
+            if command is None:
+                time.sleep(2)                           # no desktop yet: the timer runs anyway
+                continue
+            try:
+                with open(GAMES_LOG, "a") as log:
+                    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=log, text=True)
+            except OSError as exc:
+                print(f"[BOMB] could not open the bomb window: {exc}")
+                time.sleep(2)
+                continue
+            with self.lock:
+                if bomb_id not in self.held:
+                    process.kill()
+                    return
+                self.processes[bomb_id] = process
+            output, _ = process.communicate()
+            with self.lock:
+                if self.processes.get(bomb_id) is process:
+                    del self.processes[bomb_id]
+            lines = (output or "").strip().splitlines()
+            outcome = lines[-1].strip() if lines else ""
+            message = ""
+            if outcome.startswith("CUT ") or outcome.startswith("PASS "):
+                do, value = outcome.split()[0].lower(), outcome.split()[1]
+                reply = self._tell(bomb_id, do, value) or {"ok": False, "error": "NO REFEREE"}
+                if reply.get("ok") or reply.get("error") in ("NOT_YOUR_BOMB", "GAME_OVER"):
+                    print(f"[BOMB] {do} {value}: {reply.get('result') or reply.get('error')}")
+                    self._finish(bomb_id, float("inf") if do == "cut" else price)
+                    return
+                message = str(reply.get("error", "")).replace("_", " ")
+            elif outcome == "NO_PYGAME":
+                print("[BOMB] pygame is missing: sudo apt install python3-pygame")
+                time.sleep(5)
+            elif outcome != "BOOM":
+                time.sleep(0.3)                         # closed (or crashed): it comes right back
+
+
+BOMB_WINDOWS = BombWindows()
 
 
 def is_self(attacker, same_machine):
@@ -1332,8 +1526,6 @@ def make_attack(effect):
     def attack(attacker, attacker_ip, same_machine, req):
         if is_self(attacker, same_machine) and not DEBUG:
             return {"ok": False, "error": "YOU_CANNOT_ATTACK_YOURSELF"}
-        if not DEFENDING.acquire(blocking=False):
-            return {"ok": False, "error": "TARGET_IS_BUSY_DEFENDING"}
         by = clean_name(attacker)
         if REFEREE.address and PLAYER_ID:
             reply = tcp_request(REFEREE.address, {"type": "ATTACK", "pid": PLAYER_ID, "action": effect,
@@ -1345,7 +1537,6 @@ def make_attack(effect):
         else:
             reply = {"ok": False, "error": "NO_REFEREE_GAME_PAUSED"}
         if not reply.get("ok"):
-            DEFENDING.release()
             return {key: reply[key] for key in ("ok", "error", "points", "price") if key in reply}
         way = "duel" if reply.get("way") == "duel" else "task"
         answer = {"ok": True, "way": way, "price": reply.get("price", 0), "points": reply.get("points")}
@@ -1357,7 +1548,7 @@ def make_attack(effect):
             tier = battle_games.ATTACK_TIER[effect]
             answer.update(game=game, seed=seed, tier=tier)
             threading.Thread(target=defend_with_duel, daemon=True,
-                             args=(effect, reply.get("id"), by, attacker_ip, game, tier, seed)).start()
+                             args=(effect, reply.get("id"), by, attacker_ip, game, tier, seed, req.get("port"))).start()
         else:
             threading.Thread(target=defend_with_task, daemon=True,
                              args=(effect, reply.get("id"), by, attacker_ip)).start()
@@ -1384,6 +1575,19 @@ def recover(attacker, attacker_ip, same_machine, req):
     return {"ok": True, "recovered": what, "still_active": remaining}
 
 
+def vaccin(attacker, attacker_ip, same_machine, req):
+    """Only from this Pi's own client: buy the vaccin at the referee."""
+    if not same_machine:
+        return {"ok": False, "error": "ONLY_ON_YOUR_OWN_PI"}
+    if not (REFEREE.address and PLAYER_ID):
+        return {"ok": False, "error": "NO_REFEREE_GAME_PAUSED"}
+    reply = tcp_request(REFEREE.address, {"type": "VACCINE", "pid": PLAYER_ID})
+    reply = reply or {"ok": False, "error": "REFEREE_DID_NOT_ANSWER"}
+    if reply.get("ok"):
+        print(f"[VACCIN] bought for {reply.get('paid')} points" + (" - the virus is gone" if reply.get("cured") else ""))
+    return reply
+
+
 def ping(attacker, attacker_ip, same_machine, req):
     return {"ok": True, "message": "pong"}
 
@@ -1403,11 +1607,9 @@ def set_name(attacker, attacker_ip, same_machine, req):
 
 
 def status(attacker, attacker_ip, same_machine, req):
-    result = run_command(["systemctl", "is-active", "lightdm"])
     return {
         "ok": True,
         "player": PLAYER_NAME,
-        "lightdm": result["stdout"] or "unknown",
         "effects": active_effects(),
         "virus": VIRUS_SCREEN.level,
         "mode": REFEREE.mode or "no referee",
@@ -1426,12 +1628,14 @@ ACTIONS = {
     "KEYBOARD_OFF": make_attack("KEYBOARD_OFF"),
     "SCRAMBLE": make_attack("SCRAMBLE"),
     "CURSOR": make_attack("CURSOR"),
+    "BOMB": make_attack("BOMB"),
     "VIRUS": make_attack("VIRUS"),
     "RECOVER": recover,
     "SET_NAME": set_name,
+    "VACCIN": vaccin,
 }
 READ_ONLY_ACTIONS = {"PING", "STATUS"}
-OWN_PI_ACTIONS = {"SET_NAME"}        # only this Pi's own client; works without a referee
+OWN_PI_ACTIONS = {"SET_NAME", "VACCIN"}        # only this Pi's own client; works without a referee
 
 
 class BattleHandler(socketserver.StreamRequestHandler):
@@ -1479,6 +1683,7 @@ class BattleHandler(socketserver.StreamRequestHandler):
             req = {
                 "what": str(request.get("what", "")).upper()[:32],   # only ever compared to fixed names
                 "name": str(request.get("name") or "").strip()[:40],     # SET_NAME only, checked there
+                "port": duel_port(request.get("port")),                  # attacks: where the attacker hosts a duel
             }
             result = ACTIONS[action](attacker, address, same_machine, req)
 
@@ -1548,15 +1753,15 @@ def start_discovery_server():
 
 
 def test_effect(args):
-    """sudo python3 battle_agent.py test flip|rotate|keyboard|layout|cursor [seconds]"""
-    effects = {"flip": ("screen", "flip"), "rotate": ("screen", "rotate"),
+    """sudo python3 battle_agent.py test screen|flip|rotate|keyboard|layout|cursor [seconds]"""
+    effects = {"screen": ("blink", None), "flip": ("screen", "flip"), "rotate": ("screen", "rotate"),
                "keyboard": ("keyboard", "off"), "layout": ("keyboard", "scramble"), "cursor": ("cursor", None)}
     if not args or args[0] not in effects:
-        print("Usage: sudo python3 battle_agent.py test flip|rotate|keyboard|layout|cursor [seconds]")
+        print("Usage: sudo python3 battle_agent.py test screen|flip|rotate|keyboard|layout|cursor [seconds]")
         return
     seconds = float(args[1]) if len(args) > 1 else 8.0
     group, kind = effects[args[0]]
-    target = {"screen": SCREEN_TURNER, "keyboard": KEYBOARD, "cursor": CURSOR_DRIFT}[group]
+    target = {"screen": SCREEN_TURNER, "blink": SCREEN_BLINKER, "keyboard": KEYBOARD, "cursor": CURSOR_DRIFT}[group]
     result = target.start(kind) if kind else target.start()
     print(result)
     if not result.get("ok"):

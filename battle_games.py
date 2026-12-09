@@ -10,6 +10,8 @@ Try a task yourself, in a terminal on the Pi's desktop:
     python3 battle_games.py task oddone 3
     python3 battle_games.py task steady 1
     python3 battle_games.py overlay --demo        (what the virus looks like)
+    python3 battle_games.py bomb 123 80 3 Ann Ben  (a bomb: seed, seconds left, pass price, neighbours)
+    python3 battle_games.py vaccin 75              (the vaccin shop, with 75 points)
 
 Duels (pong, penalty, brawl, maze, hidnogg) happen when an attack turns into a duel
 (half of all attacks): the attacker's Pi hosts, the defender's Pi joins over TCP port 5004.
@@ -17,6 +19,9 @@ Duels (pong, penalty, brawl, maze, hidnogg) happen when an attack turns into a d
 The agent and the client start these themselves:
     task <name> <difficulty> [seconds] [title...]   exit code 0 = won, 1 = lost
     overlay                                         reads "<seed> <level>" lines
+    bomb <seed> <seconds left> <pass price> <left name> <right name> [cut|nocut] [message]   ("-" = nobody)
+    vaccin <points>                                 prints BUY or CLOSED
+                                                    prints CUT <wire>, PASS LEFT, PASS RIGHT, BOOM or CLOSED
     duel <game> host|guest <peer ip> <difficulty> <seed> <attack> <opponent>
                                                     exit code 0 = won, 1 = lost, 3 = draw, 4 = no opponent
 
@@ -44,22 +49,50 @@ ATTACK_TIER = {
     "KEYBOARD_OFF": 2,
     "CURSOR": 2,
     "SCRAMBLE": 3,
+    "BOMB": 3,
     "VIRUS": 4,
 }
 # POINTS: what an attack of each level costs. A defender who wins the task or the
 # duel earns the same amount; an attacker who wins the duel gets half back (rounded up).
-ATTACK_PRICE = {1: 2, 2: 4, 3: 6, 4: 10}
+ATTACK_PRICE = {1: 2, 2: 5, 3: 6, 4: 45}
 POINTS_START = 5          # points every player starts a game with
-POINTS_INCOME = 1         # +1 point ...
-POINTS_EVERY = 30         # ... every 30 seconds, for every player that is not dead
+POINTS_INCOME = 1         # every 30 seconds, every player that is not dead gets points:
+POINTS_INCOME_STEP = 1    #   1 the first time, then 2, then 3 ... (one more each time)
+POINTS_EVERY = 30
+
+
+def income(round_number):
+    """What everyone gets at the n-th payout of the game (1, 2, 3 ...)."""
+    return POINTS_INCOME + POINTS_INCOME_STEP * (round_number - 1)
 DUEL_CHANCE = 0.5         # chance that an attack becomes a duel (otherwise: the defender gets a task)
+SPECIAL_PRICE = {"BOMB": 12}   # attacks that cost something else than their level's price
+
+# THE BOMB (a hot potato): whoever holds it when the time runs out, or cuts a wrong wire, dies.
+BOMB_SECONDS = 80         # the fuse; it keeps running when the bomb is passed on
+BOMB_PASS_FIRST = 3       # passing the bomb to a neighbour costs 3 points the first time ...
+BOMB_PASS_STEP = 1        # ... and 1 more for every pass after that (per bomb)
+BOMB_POT_SHARE = 0.75     # defusing it pays this share of everything paid for it (rounded up)
+
+# THE VACCIN (secret: the command is hidden in the layout attack's cheat sheet)
+VACCIN_COMMAND = "there_is_no_virus"
+VACCIN_PRICE = 60         # you need at least 60 points, and it takes ALL your points
 
 WINDOW_TASKS = ["quicktime", "simon", "basket", "balance", "oddone", "steady"]
 MOUSE_TASKS = ["simon", "oddone", "steady"]       # these work while the keyboard is switched off
 
 
 def price(effect):
-    return ATTACK_PRICE[ATTACK_TIER[effect]]
+    return SPECIAL_PRICE.get(effect, ATTACK_PRICE[ATTACK_TIER[effect]])
+
+
+def bomb_pass_price(passes):
+    """What the next pass costs when the bomb was passed 'passes' times already."""
+    return BOMB_PASS_FIRST + BOMB_PASS_STEP * passes
+
+
+def bomb_pot_share(pot):
+    """What defusing pays: 75% of the pot, rounded up."""
+    return -(-pot * int(BOMB_POT_SHARE * 100) // 100)
 
 
 def refund_for_duel_win(effect):
@@ -804,12 +837,308 @@ def run_task(name, tier, seconds=60.0, title="", auto=None):
 
 
 # =========================
+# THE BOMB (pygame window; the layout itself needs no pygame: the referee checks cuts with it)
+# =========================
+BOMB_SCALE = 2                     # a normal window, 640 x 480: several bombs fit on one screen
+BOMB_WIRES = 4
+BOMB_STUB = 7                      # only this many pixels at the start of a wire have its own colour
+BOMB_STUB_COLORS = [(230, 60, 60), (70, 130, 255), (250, 210, 60), (80, 210, 100)]
+BOMB_WIRE_COLOR = (196, 128, 70)   # the rest of every wire: all the same
+BOMB_LEFT_X, BOMB_RIGHT_X = 32, 254
+BOMB_ROWS = [72, 104, 136, 168]    # where the wires start (left) and end (right)
+BOMB_TOP, BOMB_BOTTOM = 46, 202    # the wires stay between these
+
+
+def _catmull_rom(points, steps=10):
+    out = []
+    padded = [points[0]] + points + [points[-1]]
+    for i in range(1, len(padded) - 2):
+        p0, p1, p2, p3 = padded[i - 1], padded[i], padded[i + 1], padded[i + 2]
+        for step in range(steps):
+            t = step / steps
+            t2, t3 = t * t, t * t * t
+            out.append(tuple(0.5 * (2 * p1[k] + (-p0[k] + p2[k]) * t + (2 * p0[k] - 5 * p1[k] + 4 * p2[k] - p3[k]) * t2
+                                    + (-p0[k] + 3 * p1[k] - 3 * p2[k] + p3[k]) * t3) for k in (0, 1)))
+    out.append(points[-1])
+    return out
+
+
+def _add_loop(line, rng):
+    """A curl somewhere in the middle of the wire."""
+    m = rng.randrange(len(line) * 3 // 10, len(line) * 7 // 10)
+    (x0, y0), (x1, y1) = line[m - 1], line[m]
+    length = math.hypot(x1 - x0, y1 - y0) or 1.0
+    r = rng.uniform(8, 14)
+    middle = (BOMB_TOP + BOMB_BOTTOM) / 2
+    sides = sorted((-1, 1), key=lambda side: abs(y1 + (x1 - x0) / length * side * r - middle))
+    side = sides[0] if abs(y1 - middle) > 40 else rng.choice(sides)     # near the edge: curl inwards
+    nx, ny = -(y1 - y0) / length * side, (x1 - x0) / length * side
+    cx, cy = x1 + nx * r, y1 + ny * r
+    start = math.atan2(y1 - cy, x1 - cx)
+    turn = 2 * math.pi * (1 if side > 0 else -1)
+    curl = [(cx + r * math.cos(start + turn * i / 18), cy + r * math.sin(start + turn * i / 18)) for i in range(1, 19)]
+    return line[:m + 1] + curl + line[m + 1:]
+
+
+def bomb_layout(seed):
+    """The four wires of a bomb, the same for everyone who gets this seed.
+    wires[i] runs from starts[i] to ends[goes_to[i]]; 'defuse' is the wire that ends on DEFUSE."""
+    rng = random.Random(f"bomb-{seed}")
+    colors = BOMB_STUB_COLORS[:]
+    rng.shuffle(colors)
+    goes_to = list(range(BOMB_WIRES))
+    while goes_to == sorted(goes_to):
+        rng.shuffle(goes_to)
+    labels = ["EXPLODE"] * BOMB_WIRES
+    defuse_end = rng.randrange(BOMB_WIRES)
+    labels[defuse_end] = "DEFUSE"
+    wires = []
+    for i in range(BOMB_WIRES):
+        y0, y1 = BOMB_ROWS[i], BOMB_ROWS[goes_to[i]]
+        points = [(BOMB_LEFT_X, y0), (BOMB_LEFT_X + BOMB_STUB + 2, y0)]
+        for k in range(5):
+            x = 64 + k * 38 + rng.uniform(-10, 10)
+            points.append((x, rng.uniform(BOMB_TOP + 18, BOMB_BOTTOM - 18)))
+        points += [(BOMB_RIGHT_X - 10, y1), (BOMB_RIGHT_X, y1)]
+        line = _catmull_rom(points)
+        for _ in range(rng.choice((1, 1, 2))):
+            line = _add_loop(line, rng)
+        wires.append([(round(min(BOMB_RIGHT_X, max(BOMB_LEFT_X, x)), 1),
+                       round(min(BOMB_BOTTOM, max(BOMB_TOP, y)), 1)) for x, y in line])
+    return {"wires": wires, "colors": colors, "goes_to": goes_to, "labels": labels,
+            "starts": [(BOMB_LEFT_X, y) for y in BOMB_ROWS], "ends": [(BOMB_RIGHT_X, y) for y in BOMB_ROWS],
+            "defuse": goes_to.index(defuse_end), "order": rng.sample(range(BOMB_WIRES), BOMB_WIRES)}
+
+
+def bomb_defuse_wire(seed):
+    return bomb_layout(seed)["defuse"]
+
+
+def _stub(line):
+    """The first BOMB_STUB pixels of a wire (its coloured beginning)."""
+    out, walked = [line[0]], 0.0
+    for a, b in zip(line, line[1:]):
+        walked += math.hypot(b[0] - a[0], b[1] - a[1])
+        out.append(b)
+        if walked >= BOMB_STUB:
+            break
+    return out
+
+
+BOMB_PASS_LEFT_BOX = (6, 208, 150, 28)
+BOMB_PASS_RIGHT_BOX = (W - 156, 208, 150, 28)
+
+
+def bomb_hit(pos):
+    """What a click at canvas position pos means: ('cut', wire), ('pass', 'LEFT'/'RIGHT') or None."""
+    x, y = pos
+    for i, (sx, sy) in enumerate(zip([BOMB_LEFT_X] * BOMB_WIRES, BOMB_ROWS)):
+        if sx - 12 <= x <= sx + BOMB_STUB + 3 and abs(y - sy) <= 7:
+            return ("cut", i)
+    for side, (bx, by, bw, bh) in (("LEFT", BOMB_PASS_LEFT_BOX), ("RIGHT", BOMB_PASS_RIGHT_BOX)):
+        if bx <= x < bx + bw and by <= y < by + bh:
+            return ("pass", side)
+    return None
+
+
+def draw_bomb(canvas, layout, left, pass_price, message, fonts, tick, names=("-", "-")):
+    import pygame
+    small, big = fonts
+    canvas.fill((22, 20, 26))
+    # the bomb and its fuse
+    image = art("bomb")
+    if image is not None:
+        canvas.blit(image, (8, 4))
+    else:
+        pygame.draw.circle(canvas, (8, 8, 10), (28, 30), 15)
+        pygame.draw.circle(canvas, (70, 70, 80), (23, 25), 3)
+        pygame.draw.rect(canvas, (60, 60, 70), (33, 12, 7, 6))
+        pygame.draw.line(canvas, (170, 150, 110), (38, 12), (46, 6), 2)
+        if (tick // 3) % 2 == 0:
+            pygame.draw.circle(canvas, (255, 200, 60), (47, 6), 3)
+    seconds = max(0, int(math.ceil(left)))
+    text = big.render(str(seconds), False, RED if seconds <= 10 and (tick // 5) % 2 == 0 else WHITE)
+    canvas.blit(text, (W - text.get_width() - 10, 6))
+    # the terminal block on the left, the labels on the right
+    pygame.draw.rect(canvas, (55, 55, 64), (12, BOMB_ROWS[0] - 14, 18, BOMB_ROWS[-1] - BOMB_ROWS[0] + 28))
+    for y in BOMB_ROWS:
+        pygame.draw.rect(canvas, (150, 150, 160), (17, y - 3, 7, 7))
+    for (x, y), label in zip(layout["ends"], layout["labels"]):
+        pygame.draw.circle(canvas, (150, 150, 160), (int(x), int(y)), 3)
+        canvas.blit(small.render(label, False, GREY), (x + 6, y - 5))
+    # the wires: all the same colour, only their very beginnings differ
+    for i in layout["order"]:
+        line = layout["wires"][i]
+        pygame.draw.lines(canvas, (10, 10, 12), False, line, 4)
+        pygame.draw.lines(canvas, BOMB_WIRE_COLOR, False, line, 2)
+    for i in range(BOMB_WIRES):
+        pygame.draw.lines(canvas, layout["colors"][i], False, _stub(layout["wires"][i]), 2)
+    # passing: an arrow each way, with what it costs
+    for side, name, (bx, by, bw, bh) in (("LEFT", names[0], BOMB_PASS_LEFT_BOX), ("RIGHT", names[1], BOMB_PASS_RIGHT_BOX)):
+        nobody = name in ("", "-")
+        pygame.draw.rect(canvas, (30, 30, 38) if nobody else (70, 66, 92), (bx, by, bw, bh))
+        pygame.draw.rect(canvas, GREY, (bx, by, bw, bh), 1)
+        who = "nobody" if nobody else (name if len(name) <= 12 else name[:11] + ".")
+        label = f"< Pass to {who} ({pass_price})" if side == "LEFT" else f"Pass to {who} ({pass_price}) >"
+        image = small.render(label, False, GREY if nobody else WHITE)
+        canvas.blit(image, (bx + (bw - image.get_width()) // 2, by + (bh - image.get_height()) // 2 + 1))
+    if message:
+        center_text(canvas, small, message, 22, YELLOW)
+
+
+def draw_boom(canvas, fonts, frame):
+    import pygame
+    rng = random.Random(frame)
+    canvas.fill((255, 240, 200) if frame < 3 else (20, 10, 8))
+    for _ in range(14):
+        color = rng.choice([(255, 140, 30), (255, 210, 60), (200, 40, 20)])
+        pygame.draw.circle(canvas, color, (W // 2 + rng.randint(-90, 90), H // 2 + rng.randint(-70, 70)),
+                           rng.randint(10, 40) + frame * 2)
+    center_text(canvas, fonts[1], "BOOM", H // 2 - 14, WHITE)
+
+
+def run_bomb(seed, left, pass_price, message="", auto=None, names=("-", "-"), can_cut=True):
+    """The bomb window. Returns 'CUT <n>', 'PASS LEFT', 'PASS RIGHT', 'BOOM' (time ran out) or 'CLOSED'.
+    'auto' is only used by tests: {"dt", "events" (a function), "canvas"}."""
+    import pygame
+    layout = bomb_layout(seed)
+    if auto is None:
+        pygame.display.init()
+        pygame.font.init()
+        window = pygame.display.set_mode((W * BOMB_SCALE, H * BOMB_SCALE))
+        pygame.display.set_caption("BOMB")
+        canvas = pygame.Surface((W, H))
+    else:
+        window, canvas = None, auto["canvas"]
+    fonts = (pygame.font.Font(None, 16), pygame.font.Font(None, 40))
+    clock = pygame.time.Clock()
+    left, tick, result = float(left), 0, None
+    while result is None:
+        dt = clock.tick(20) / 1000.0 if auto is None else auto["dt"]
+        for event in (pygame.event.get() if auto is None else auto["events"]()):
+            if event.type == pygame.QUIT or (event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE):
+                result = "CLOSED"
+            elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1 and result is None:
+                x, y = event.pos
+                hit = bomb_hit((x // BOMB_SCALE, y // BOMB_SCALE) if auto is None else (x, y))
+                if hit and hit[0] == "cut" and not can_cut:
+                    pass                                # vaccinated: the wires don't come loose
+                elif hit and hit[0] == "cut":
+                    result = f"CUT {hit[1]}"
+                elif hit:
+                    result = f"PASS {hit[1]}"
+        left -= dt
+        if left <= 0 and result is None:
+            result = "BOOM"
+        draw_bomb(canvas, layout, left, pass_price, message, fonts, tick, names)
+        tick += 1
+        if window is not None:
+            pygame.transform.scale(canvas, window.get_size(), window)
+            pygame.display.flip()
+    # what the player sees right away (the referee decides for real)
+    if result == "BOOM" or (result.startswith("CUT") and int(result.split()[1]) != layout["defuse"]):
+        for frame in range(14):
+            draw_boom(canvas, fonts, frame)
+            if window is not None:
+                pygame.transform.scale(canvas, window.get_size(), window)
+                pygame.display.flip()
+                pygame.time.wait(70)
+    elif result.startswith("CUT") and window is not None:
+        canvas.fill((10, 30, 14))
+        center_text(canvas, fonts[1], "DEFUSED", H // 2 - 14, GREEN)
+        pygame.transform.scale(canvas, window.get_size(), window)
+        pygame.display.flip()
+        pygame.time.wait(1200)
+    if window is not None:
+        pygame.quit()
+    return result
+
+
+VACCIN_SIZE = (640, 480)          # real pixels (not the games' 320 x 240), so Linus stays recognizable
+VACCIN_PHOTO = (24, 72)           # top left of the 264 x 352 picture
+VACCIN_BUY_BOX = (380, 330, 200, 56)
+
+
+def draw_vaccin(canvas, points, fonts, tick):
+    import pygame
+    small, big = fonts
+    canvas.fill((18, 26, 24))
+    photo = draw_vaccin.__dict__.get("photo")
+    if photo is None:
+        try:
+            photo = pygame.image.load(os.path.join(ASSETS, "vaccin_linus.png"))
+            photo = pygame.transform.scale(photo, (photo.get_width() * 2, photo.get_height() * 2))
+        except (pygame.error, FileNotFoundError):
+            photo = pygame.Surface((264, 352))
+            photo.fill((60, 60, 60))
+        draw_vaccin.photo = photo
+    px, py = VACCIN_PHOTO
+    canvas.blit(photo, (px, py))
+    pygame.draw.rect(canvas, (150, 240, 200), (px - 4, py - 4, photo.get_width() + 8, photo.get_height() + 8), 4)
+    # LINUS APPROVED, with a crude black outline
+    title = "LINUS APPROVED"
+    shine = (255, 220, 60) if (tick // 10) % 2 == 0 else (255, 240, 130)
+    for dx, dy in ((-3, 0), (3, 0), (0, -3), (0, 3), (-2, -2), (2, 2), (-2, 2), (2, -2)):
+        image = big.render(title, False, (0, 0, 0))
+        canvas.blit(image, ((VACCIN_SIZE[0] - image.get_width()) // 2 + dx, 12 + dy))
+    image = big.render(title, False, shine)
+    canvas.blit(image, ((VACCIN_SIZE[0] - image.get_width()) // 2, 12))
+    # the shop on the right
+    cx = 480
+    def centered(font, text, y, color):
+        image = font.render(text, False, color)
+        canvas.blit(image, (cx - image.get_width() // 2, y))
+    centered(big, "VACCIN", 120, (150, 240, 200))
+    centered(small, f"{VACCIN_PRICE}+ points", 210, WHITE)
+    centered(small, f"you have {points}", 250, GREY)
+    bx, by, bw, bh = VACCIN_BUY_BOX
+    pygame.draw.rect(canvas, (40, 120, 80), (bx, by, bw, bh))
+    pygame.draw.rect(canvas, (150, 240, 200), (bx, by, bw, bh), 3)
+    image = big.render("BUY", False, WHITE)
+    canvas.blit(image, (bx + (bw - image.get_width()) // 2, by + (bh - image.get_height()) // 2 + 2))
+
+
+def run_vaccin(points, auto=None):
+    """The vaccin shop window. Returns 'BUY' or 'CLOSED'. 'auto' is only used by tests."""
+    import pygame
+    if auto is None:
+        pygame.display.init()
+        pygame.font.init()
+        screen = pygame.display.set_mode(VACCIN_SIZE)
+        pygame.display.set_caption("VACCIN")
+    else:
+        screen = auto["canvas"]
+    fonts = (pygame.font.Font(None, 36), pygame.font.Font(None, 72))
+    clock = pygame.time.Clock()
+    result, tick = None, 0
+    while result is None:
+        if auto is None:
+            clock.tick(20)
+        for event in (pygame.event.get() if auto is None else auto["events"]()):
+            if wants_out(event):
+                result = "CLOSED"
+            elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                bx, by, bw, bh = VACCIN_BUY_BOX
+                if bx <= event.pos[0] < bx + bw and by <= event.pos[1] < by + bh:
+                    result = "BUY"
+        draw_vaccin(screen, points, fonts, tick)
+        tick += 1
+        if auto is None:
+            pygame.display.flip()
+    if auto is None:
+        pygame.quit()
+    return result
+
+
+# =========================
 # DUELS (two Pis, real time) - half of all attacks become one
 # =========================
 # The attacker's Pi is the HOST: it runs the game and sends what it looks
 # like 30 times a second. The defender's Pi is the GUEST: it sends its keys
 # and draws what the host sends. Both see the same picture.
-DUEL_PORT = 5004
+DUEL_PORT = 5004                # the attacker's client picks a free one of DUEL_PORT ... DUEL_PORT + DUEL_PORTS - 1
+DUEL_PORTS = 50                 #   (one per duel it hosts, so several duels can run at once)
+DUEL_SCALE = 2                  # duel windows: 640 x 480, a normal window
 DUEL_CONNECT_SECONDS = 15       # no opponent by then = the challenge is called off
 DUEL_COUNTDOWN = INTRO_SECONDS
 FLOOR = 200
@@ -1437,6 +1766,7 @@ def draw_brawl_moves(surface, top):
     import pygame
     tiny = draw_brawl_moves.__dict__.setdefault("font", pygame.font.Font(None, 12))
     rows = brawl_move_list()
+    rows.insert(len(rows) * 2 // 3, (["vaccin"], VACCIN_COMMAND))     # secret: looks like just another move
     half = (len(rows) + 1) // 2
     for i, (tokens, name) in enumerate(rows):
         col, row = divmod(i, half)
@@ -1910,6 +2240,22 @@ def read_keys(events):
     return held, pressed
 
 
+def duel_window():
+    """A normal window, DUEL_SCALE times the 320 x 240 picture, enlarged by the graphics chip.
+    SCALED on its own would pick the biggest size that fits the screen; we set the size after."""
+    import pygame
+    screen = pygame.display.set_mode((W, H), pygame.SCALED)
+    try:
+        import warnings
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            from pygame._sdl2.video import Window
+            Window.from_display_module().size = (W * DUEL_SCALE, H * DUEL_SCALE)
+    except Exception:
+        pass                         # older pygame: keep the size SCALED chose
+    return screen
+
+
 def run_duel(game, role, peer_ip, tier, seed, label, opponent, bot=False, fast=False, port=None):
     """Play one duel. Returns 'WIN', 'LOSE', 'DRAW' or 'CANCEL' (opponent never showed up).
     bot / fast are for testing: the computer plays, as fast as possible."""
@@ -1920,8 +2266,14 @@ def run_duel(game, role, peer_ip, tier, seed, label, opponent, bot=False, fast=F
     cls = DUELS[game]
     pygame.display.init()
     pygame.font.init()
-    screen = open_window()
+    # a normal window (not fullscreen): it can be dragged, several duels fit next to each other,
+    # and the client stays usable. Drawn at 320 x 240; the GRAPHICS CHIP enlarges it (SCALED),
+    # like in fullscreen, so the Pi's processor doesn't have to.
+    screen = duel_window()
     pygame.display.set_caption(f"DUEL: {cls.NAME} vs {opponent}")
+
+    def present():
+        pygame.display.flip()
     SPRITES.update({key: sprite for key, sprite in (
         ("pong_paddle", load_sprite("pong_paddle", (6, Pong.PAD))),
         ("pong_ball", load_sprite("pong_ball", (6, 6))),
@@ -1936,7 +2288,7 @@ def run_duel(game, role, peer_ip, tier, seed, label, opponent, bot=False, fast=F
         screen.fill(BLACK)
         for number, line in enumerate(lines):
             center_text(screen, font, line, 70 + number * 20, color if number == 0 else WHITE)
-        pygame.display.flip()
+        present()
 
     # ---- connect
     link, server, deadline = None, None, time.time() + DUEL_CONNECT_SECONDS
@@ -2035,7 +2387,7 @@ def run_duel(game, role, peer_ip, tier, seed, label, opponent, bot=False, fast=F
                 cls.draw(screen, shown, role, font)
             center_text(screen, font, f"{cls.NAME}   vs {opponent}   {shown.get('t', '')}", 4, role_color(role))
         if not fast:
-            pygame.display.flip()
+            present()
     link.close()
     if not fast:
         screen.fill(BLACK)
@@ -2043,7 +2395,7 @@ def run_duel(game, role, peer_ip, tier, seed, label, opponent, bot=False, fast=F
                     {"WIN": GREEN, "LOSE": RED, "DRAW": YELLOW}[result])
         center_text(screen, font, {"WIN": f"{opponent} gets {label}", "LOSE": f"you get {label}",
                                    "DRAW": "nobody gets hit"}[result], 130)
-        pygame.display.flip()
+        present()
         pygame.time.wait(2000)
     pygame.quit()
     return result
@@ -2177,6 +2529,28 @@ def main():
             sys.exit(2)
         print("WIN" if won else "LOSE", flush=True)
         sys.exit(0 if won else 1)
+    if len(args) >= 4 and args[0] == "bomb":
+        # bomb <seed> <seconds left> <pass price> [<left name> <right name> [cut|nocut] [message...]]
+        names = (args[4], args[5]) if len(args) >= 6 else ("-", "-")
+        rest = args[6:]
+        can_cut = True
+        if rest[:1] in (["cut"], ["nocut"]):
+            can_cut, rest = rest[0] == "cut", rest[1:]
+        try:
+            result = run_bomb(args[1], float(args[2]), int(args[3]), " ".join(rest), names=names, can_cut=can_cut)
+        except ImportError:
+            print("NO_PYGAME")
+            sys.exit(2)
+        print(result, flush=True)
+        sys.exit(0)
+    if len(args) >= 2 and args[0] == "vaccin":
+        try:
+            result = run_vaccin(int(args[1]) if args[1].lstrip("-").isdigit() else 0)
+        except ImportError:
+            print("NO_PYGAME")
+            sys.exit(2)
+        print(result, flush=True)
+        sys.exit(0)
     if len(args) >= 8 and args[0] == "duel" and args[1] in DUELS and args[2] in ("host", "guest"):
         # duel <game> host|guest <peer ip> <difficulty> <seed> <attack label> <opponent name> [--bot] [--fast] [--port N]
         extra = args[8:]
