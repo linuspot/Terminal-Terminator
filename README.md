@@ -106,7 +106,7 @@ Only run **one** referee on a network. Windows even lets two referees start on t
 | `attack keyboard <name>` | The keyboard does nothing; the mouse still works | 10 s | 2 | 5 |
 | `attack cursor <name>` | The mouse pointer keeps drifting slowly in a wandering direction | 2 min | 2 | 5 |
 | `attack layout <name>` | Letter and number keys are scrambled together, the arrow keys among themselves; a cheat sheet appears on their desktop | 1 min | 3 | 6 |
-| `attack bomb <name>` | A bomb window with a timer: cut the right wire or pass it on, or die | 80 s | 3 | 12 |
+| `attack bomb <name>` | A bomb window with a timer: cut the right wire or pass it on, or die | 60 s | 3 | 12 |
 | `attack virus <name>` | The screen slowly turns black, then the player dies | 5 min | 4 | 45 |
 
 - The level sets how hard the task or duel is. Durations: `EFFECT_SECONDS` in `battle_agent.py` (the screen's blink pattern: `SCREEN_BLINKS`). Levels: `ATTACK_TIER` in `battle_games.py`.

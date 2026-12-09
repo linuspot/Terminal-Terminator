@@ -68,7 +68,7 @@ DUEL_CHANCE = 0.5         # chance that an attack becomes a duel (otherwise: the
 SPECIAL_PRICE = {"BOMB": 12}   # attacks that cost something else than their level's price
 
 # THE BOMB (a hot potato): whoever holds it when the time runs out, or cuts a wrong wire, dies.
-BOMB_SECONDS = 80         # the fuse; it keeps running when the bomb is passed on
+BOMB_SECONDS = 60         # the fuse; it keeps running when the bomb is passed on
 BOMB_PASS_FIRST = 3       # passing the bomb to a neighbour costs 3 points the first time ...
 BOMB_PASS_STEP = 1        # ... and 1 more for every pass after that (per bomb)
 BOMB_POT_SHARE = 0.75     # defusing it pays this share of everything paid for it (rounded up)
@@ -256,7 +256,7 @@ class QuickTime(Task):
     """A needle sweeps around a ring. SPACE while it is inside the bright zone.
     Harder = faster needle, smaller zone, more hits in a row."""
 
-    SPEED = {1: 0.55, 2: 0.85, 3: 1.1, 4: 1.35}      # turns per second
+    SPEED = {1: 0.55, 2: 0.9, 3: 1.2, 4: 1.5}      # turns per second
     ZONE = {1: 70, 2: 48, 3: 36, 4: 26}             # zone size in degrees
     HITS = {1: 1, 2: 2, 3: 3, 4: 3}
     MAX_TURNS = 3                            # per hit, then you were too slow
@@ -325,7 +325,7 @@ class Simon(Task):
     Harder = longer sequence, shown faster. Mouse only (works with the keyboard off)."""
 
     LENGTH = {1: 3, 2: 5, 3: 6, 4: 7}
-    SHOW = {1: 0.6, 2: 0.5, 3: 0.45, 4: 0.36}          # seconds each square stays lit (never flashing fast)
+    SHOW = {1: 0.6, 2: 0.5, 3: 0.4, 4: 0.25}          # seconds each square stays lit (never flashing fast)
     GAP = 0.2
 
     TITLE = "SIMON SAYS"
@@ -407,8 +407,8 @@ class Basket(Task):
 
     LANES, ROWS = 5, 8
     CATCH = {1: 6, 2: 10, 3: 12, 4: 15}
-    MISSES = {1: 3, 2: 3, 3: 3, 4: 2}
-    FALL = {1: 0.40, 2: 0.30, 3: 0.25, 4: 0.20}       # seconds per row
+    MISSES = {1: 3, 2: 2, 3: 1, 4: 2}
+    FALL = {1: 0.35, 2: 0.28, 3: 0.25, 4: 0.20}       # seconds per row
     SPAWN = {1: 1.5, 2: 1.1, 3: 0.9, 4: 0.72}         # seconds between new balls
 
     TITLE = "BASKET"
@@ -503,9 +503,9 @@ def user_glove():
 class Balance(Task):
     TITLE = "BALANCE"
     CONTROLS = [("LEFT / RIGHT", "push the top of the pole")]
-    HOLD = {1: 6, 2: 9, 3: 11, 4: 13}            # seconds to survive
-    WOBBLE = {1: 20.0, 2: 45.0, 3: 65.0, 4: 85.0}  # how hard the random gusts push
-    GRAVITY = {1: 140.0, 2: 190.0, 3: 225.0, 4: 260.0}  # how fast a leaning pole falls further
+    HOLD = {1: 7, 2: 7, 3: 7, 4: 7}            # seconds to survive
+    WOBBLE = {1: 40.0, 2: 50.0, 3: 65.0, 4: 85.0}  # how hard the random gusts push
+    GRAVITY = {1: 160.0, 2: 190.0, 3: 225.0, 4: 260.0}  # how fast a leaning pole falls further
     FALL = 70                             # degrees: past this, it falls over
 
     def __init__(self, tier):
@@ -605,9 +605,9 @@ class OddOneOut(Task):
     TITLE = "ODD ONE OUT"
     CONTROLS = [("MOUSE", "click the one that is different")]
     PIXEL_GRID = {1: 5, 2: 7, 3: 8, 4: 10}         # squares per row
-    SHADE = {1: 0.22, 2: 0.12, 3: 0.085, 4: 0.06}     # how different the odd colour is (smaller = harder)
+    SHADE = {1: 0.10, 2: 0.09, 3: 0.08, 4: 0.055}     # how different the odd colour is (smaller = harder)
     HEAD_GRID = {1: 3, 2: 4, 3: 5, 4: 5}          # the easter egg grid
-    ROUNDS = {1: 2, 2: 3, 3: 3, 4: 3}
+    ROUNDS = {1: 3, 2: 3, 3: 3, 4: 3}
     KINDS = {1: ["blue headband", "gold hair"], 2: ["no eyes", "no mouth", "gold hair"],
              3: ["one spike missing", "squint", "no mouth"],
              4: ["one spike missing", "squint", "small mouth"]}
@@ -697,8 +697,8 @@ class SteadyHand(Task):
     TITLE = "STEADY HAND"
     HIDE_CURSOR = True
     CONTROLS = [("MOUSE", "move from START to GOAL")]
-    WIDTH = {1: 18, 2: 12, 3: 9, 4: 7}            # width of the path in pixels
-    WIGGLES = {1: 2, 2: 3, 3: 4, 4: 4}
+    WIDTH = {1: 13, 2: 12, 3: 9, 4: 7}            # width of the path in pixels
+    WIGGLES = {1: 2, 2: 3, 3: 4, 4: 5}
 
     def __init__(self, tier):
         super().__init__(tier)
@@ -1176,7 +1176,7 @@ class Pong:
     INTRO = ["Hit the ball past your opponent.", "One goal wins.", "The ball keeps speeding up!"]
     CONTROLS = [("UP", "paddle up"), ("DOWN", "paddle down")]
     SIDE = {"host": "You are on the LEFT (blue)", "guest": "You are on the RIGHT (orange)"}
-    LIMIT = 90
+    LIMIT = 40
     PAD = 34
     TOP = 18
 
@@ -1196,7 +1196,7 @@ class Pong:
         for role in ("host", "guest"):
             move = (inputs[role].has("down") - inputs[role].has("up")) * 170 * dt
             self.pad[role] = min(H - 4 - self.PAD / 2, max(self.TOP + self.PAD / 2, self.pad[role] + move))
-        speedup = 1 + 0.03 * dt                      # starts slow, keeps getting faster
+        speedup = 1 + 0.2 * dt                      # starts slow, keeps getting faster
         self.vx *= speedup
         self.vy *= speedup
         old_x = self.bx
@@ -1361,9 +1361,9 @@ class Penalty:
 # =========================
 # BRAWL - the user's fighter. EVERY MOVE IS IN THE TABLE BELOW: change damage there.
 # =========================
-BRAWL_HEALTH = 1000             # each player's yellow bar (no numbers are ever shown)
+BRAWL_HEALTH = 200             # each player's yellow bar (no numbers are ever shown)
 GOLDEN_BONUS = 1.25            # Golden Mode: attacks do this much damage (1.25 = a quarter more)
-GOLDEN_SECONDS = 10            # how long Golden Mode lasts (once per duel)
+GOLDEN_SECONDS = 20            # how long Golden Mode lasts (once per duel)
 BLOCK_LETS_THROUGH = 0.2       # a blocked hit still does this share of its damage
 KNOCKDOWN_SECONDS = 0.9        # lying on the floor after a knockdown (can't be hit), then getting up
 COMBO_GAP = 0.6                # seconds allowed between the taps of a combo (more = easier long combos)
@@ -1782,8 +1782,8 @@ class Maze:
              "First to the yellow flag wins."]
     CONTROLS = [("ARROWS", "push yourself - you keep sliding!")]
     SIDE = {"host": "You are BLUE", "guest": "You are ORANGE"}
-    COLS, ROWS, CELL = 9, 5, 32
-    LIMIT = 90
+    COLS, ROWS, CELL = 7, 5, 32
+    LIMIT = 60
     RADIUS = 3
 
     def __init__(self, seed, tier):
@@ -1961,7 +1961,7 @@ class Hidnogg:
     CONTROLS = [("LEFT / RIGHT", "run"), ("UP", "jump"), ("SPACE", "stab")]
     SIDE = {"host": "You are BLUE and run RIGHT >>>", "guest": "<<< You are ORANGE and run LEFT"}
     SCREENS = 5
-    LIMIT = 150
+    LIMIT = 90
     GOAL = {"host": 1, "guest": -1}       # host runs right, guest runs left
 
     def __init__(self, seed, tier):
