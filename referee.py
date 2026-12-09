@@ -289,6 +289,10 @@ class Game:
         elif kind == "winner":
             self.over = True
             self.winner = pid
+        elif kind == "gift":                   # the referee hands out points by hand
+            for receiver in event.get("pids", []):
+                if receiver in self.players:
+                    self.players[receiver]["points"] += int(event.get("amount", 0))
         elif kind == "income":
             if "round" in event:
                 self.income_round = int(event["round"])
@@ -320,6 +324,9 @@ class Game:
             return f"{name} left (their Pi was reflashed for a new player)"
         if kind == "rename":
             return f"{event.get('old')} is now called {name}"
+        if kind == "gift":
+            who = event.get("to") or ", ".join(self.name_of(p) for p in event.get("pids", []))
+            return f"The referee gave {event.get('amount')} points to {who}"
         if kind == "seat":
             return "Seating: " + ", ".join(self.name_of(p) for p in event.get("order", []))
         if kind == "down":
@@ -1011,6 +1018,7 @@ def print_help():
     print("                                 the table, each next name sits to the RIGHT of the one before")
     print("  rename Old Name -> New Name    Fix a typo in a name")
     print("  revive Name                    Bring a down or dead player back")
+    print("  give 20 [Name]                 Give points: to everyone still alive, or to one player")
     print("  log [n]                        Show the last n ledger lines (default 15)")
     print("  setup                          The line that puts the game on a Pi (and the one that removes it)")
     print("  help                           This list")
@@ -1082,6 +1090,25 @@ def console(game):
                     print(f"{player['name']} is alive and not infected.")
                 else:
                     game.emit("revive", pid=player["pid"], by="referee")   # also cures the virus
+        elif verb == "give":
+            amount, _, name = rest.partition(" ")
+            name = name.strip()
+            if not amount.isdigit() or int(amount) <= 0:
+                print("Usage: give <points> [Name]   (no name = every player who is not dead)")
+                continue
+            with game.lock:
+                if name:
+                    player = game.find_by_name(name)
+                    if not player:
+                        print(f"No player called '{name}'.")
+                        continue
+                    game.emit("gift", pids=[player["pid"]], amount=int(amount), to=player["name"])
+                else:
+                    pids = [pid for pid, p in game.active().items() if p["status"] != "dead"]
+                    if not pids:
+                        print("Nobody to give points to.")
+                        continue
+                    game.emit("gift", pids=pids, amount=int(amount), to="everyone still alive")
         elif verb == "new" and rest.lower().startswith("game"):
             mode = rest[4:].strip().lower() or DEFAULT_MODE     # plain "new game" = versus
             if mode not in MODES:

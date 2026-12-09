@@ -188,6 +188,7 @@ Put the PNG files in an `assets` folder next to `battle_games.py`. Anything miss
 | `seat A, B, C` | Set the seating order (each next name sits to the right of the one before) |
 | `rename Old -> New` | Rename a player |
 | `revive Name` | Bring a down or dead player back |
+| `give 20` / `give 20 Name` | Give points by hand (for a round that drags on): to everyone who is not dead, or to one player. It is saved in the ledger |
 | `log [n]` | Show the last n ledger lines |
 | `setup` | The lines that put the game on a Pi and remove it again |
 | `help` | List the commands |
