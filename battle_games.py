@@ -2250,7 +2250,10 @@ def duel_window():
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             from pygame._sdl2.video import Window
-            Window.from_display_module().size = (W * DUEL_SCALE, H * DUEL_SCALE)
+            # Keep this object for as long as the window lives: in pygame 2.6 (on the Pis),
+            # throwing it away destroys the window and the next event crashes (segfault).
+            duel_window.sdl_window = Window.from_display_module()
+            duel_window.sdl_window.size = (W * DUEL_SCALE, H * DUEL_SCALE)
     except Exception:
         pass                         # older pygame: keep the size SCALED chose
     return screen
