@@ -90,7 +90,7 @@ Only run **one** referee on a network. Windows even lets two referees start on t
   - **Task:** the defender gets a task. Win it: the attack is stopped and **they get the points you paid**. Lose it: the attack hits them.
   - **Duel:** you play a duel against each other. **The loser gets the attack.** If the defender wins, they get the points you paid and your own attack hits you. If you win, the attack hits them and **you get half your points back** (rounded up).
 - A draw: nobody is hit, nobody gets points. A duel that never starts (the other Pi doesn't join): you get your points back.
-- You can be hit by several attacks at once: several tasks, duels and bombs can be open on one screen at the same time (task windows are fullscreen, so a newer task covers an older one; duels and bombs open in normal windows).
+- You can be hit by several attacks at once: several tasks, duels and bombs can be open on one screen at the same time (tasks, duels and bombs all open in normal windows that you can drag aside).
 - No lives, no revives: dead is dead.
 - `points` in the client shows yours; the prompt shows them too. The referee's `status` lists everyone's.
 - Prices: `ATTACK_PRICE` in `battle_games.py`; start, income and the coin: `POINTS_START`, `POINTS_INCOME`, `POINTS_INCOME_STEP`, `POINTS_EVERY`, `DUEL_CHANCE` (same file).
@@ -127,7 +127,7 @@ Only run **one** referee on a network. Windows even lets two referees start on t
 
 Every task window and duel starts with an **intro screen**: the game's name, a short explanation (with the real numbers for this difficulty, or which side you are in a duel), the controls as key caps and a 5-second countdown. Each game's keys are in its `CONTROLS` list in `battle_games.py`. The game begins at 0. The length is `INTRO_SECONDS` in `battle_games.py`. A task's own time limit starts after the intro.
 
-Task windows open **fullscreen**: on a Pi 3 that runs at about 60 frames per second, while a big normal window manages only about 19. **Duels open in a normal 640 × 480 window** that you can drag around; several duels can be open at once and the attacker can keep typing in the client while dueling (`DUEL_SCALE` in `battle_games.py`). The graphics chip enlarges the duel picture, like in fullscreen; how smooth it is on a Pi 3 is not measured yet. Press **Esc** to close a task or duel (that counts as giving up). For a normal task window, on a laptop for example, start the agent or client with `BATTLE_WINDOWED=1`.
+**Tasks and duels open in a normal 640 × 480 window** that you can drag around; several can be open at once and the attacker can keep typing in the client while dueling (`DUEL_SCALE` in `battle_games.py`). The graphics chip enlarges the picture, so the Pi's processor doesn't have to. Press **Esc** or close the window to quit a task or duel (that counts as giving up). For the old fullscreen task windows, start the agent with `BATTLE_FULLSCREEN=1`.
 
 **When the coin says task**, a task window pops up on the defender's screen **before** the attack lands. They have 30 seconds after the intro (`SAVE_TASK_SECONDS` in `battle_agent.py`). Win it and the attack never happens; lose it, close it or let the time run out, and it hits. If their keyboard is already off, the task is one of the mouse-only ones (simon, odd one out, steady hand). The attacker doesn't play a task.
 

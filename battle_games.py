@@ -122,20 +122,21 @@ TASK_HELP = {
 # TASKS (pygame)
 # =========================
 W, H = 320, 240          # pixel-art canvas; the window scales it up
-# Fullscreen: on a Pi 3 the graphics chip then does the enlarging (about 110 frames
-# per second). A big normal window has to be enlarged by the processor (about 19).
-# BATTLE_WINDOWED=1 gives a normal window, for testing on a laptop.
-FULLSCREEN = os.environ.get("BATTLE_WINDOWED") != "1"
+# Tasks open in a normal window that can be dragged around, like the duels (several can be
+# open at once). The graphics chip does the enlarging. BATTLE_FULLSCREEN=1 gives the old
+# fullscreen task windows back.
+FULLSCREEN = os.environ.get("BATTLE_FULLSCREEN") == "1"
 
 
 def open_window():
     import pygame
-    flags = pygame.SCALED | (pygame.FULLSCREEN if FULLSCREEN else 0)
-    return pygame.display.set_mode((W, H), flags)
+    if FULLSCREEN:
+        return pygame.display.set_mode((W, H), pygame.SCALED | pygame.FULLSCREEN)
+    return duel_window()
 
 
 def wants_out(event):
-    """Closing the window, or Esc (there is no close button in fullscreen)."""
+    """Closing the window, or Esc."""
     import pygame
     return event.type == pygame.QUIT or (event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE)
 BLACK = (12, 12, 16)
